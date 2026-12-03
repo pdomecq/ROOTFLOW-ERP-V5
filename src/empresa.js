@@ -11,7 +11,8 @@ export const EMPRESA = {
   cif: 'B27535137',
   iban: 'ES58 0182 4015 6002 0261 4010',
   banco: 'BBVA',
-  swift: 'BBVAESMMXXX'
+  swift: 'BBVAESMMXXX',
+  instagram: 'https://www.instagram.com/rootflow_es' // V128: enlace del email de facturas (copia en portal-cliente)
 };
 
 // ==================== ROOTFLOW LOGO OFICIAL ====================
