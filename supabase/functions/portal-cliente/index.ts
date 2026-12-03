@@ -875,9 +875,9 @@ async function leerUrlResena(supabase: any) {
 // quedan las estrellas y el texto, que también son el enlace.
 const LOGO_GOOGLE = "https://rootflow-erp.vercel.app/email-google.png";
 const LOGO_INSTAGRAM = "https://rootflow-erp.vercel.app/email-instagram.png";
-const TEXTOS_RESENA: Record<string, string> = {
-  es: "Déjanos tu opinión en Google, nos ayuda mucho",
-  en: "Leave us a Google review, it helps us a lot",
+const TEXTOS_RESENA: Record<string, string> = { // V130: más corto, para que quepa en una línea
+  es: "Déjanos tu opinión en Google",
+  en: "Leave us a Google review",
 };
 export function lineaResenaInstagram(resena: { url: string; idioma?: string } | null) {
   const enlace = (href: string, contenido: string, extra = "") => `<a href="${esc(href)}" target="_blank" style="color:#666666;text-decoration:none;${extra}">${contenido}</a>`;
@@ -885,11 +885,12 @@ export function lineaResenaInstagram(resena: { url: string; idioma?: string } | 
   const partes: string[] = [];
   if (resena) partes.push(enlace(resena.url, `${icono(LOGO_GOOGLE)}&nbsp;<span style="color:#F4B400;font-size:14px;letter-spacing:1px;">&#9733;&#9733;&#9733;&#9733;&#9733;</span>&nbsp;${esc(TEXTOS_RESENA[resena.idioma === "en" ? "en" : "es"])}`));
   const ig = String(EMPRESA.instagram || "");
-  if (ig) partes.push(enlace(ig, `${icono(LOGO_INSTAGRAM)}&nbsp;@${esc(ig.split("/").filter(Boolean).pop())}`, "white-space:nowrap;"));
+  // V130: Instagram solo con su logo (el @ va en el title) para que todo quepa en una línea también en el móvil
+  if (ig) partes.push(enlace(ig, `<img src="${LOGO_INSTAGRAM}" width="16" height="16" alt="Instagram" title="Instagram @${esc(ig.split("/").filter(Boolean).pop())}" style="vertical-align:middle;border:0;">`));
   if (!partes.length) return "";
   return `
     <!-- V128: reseña en Google e Instagram -->
-    <p style="margin:18px 0 0;font-size:13px;line-height:22px;color:#666666;font-family:Arial,Helvetica,sans-serif;">${partes.join('<span style="color:#cccccc;">&nbsp;&nbsp;·&nbsp;&nbsp;</span>')}</p>`;
+    <p style="margin:18px 0 0;font-size:13px;line-height:22px;color:#666666;font-family:Arial,Helvetica,sans-serif;">${partes.join("&nbsp;&nbsp;&nbsp;&nbsp;")}</p>`;
 }
 
 // V128: versión de texto plano del email (la misma información; los enlaces como «texto: URL»)
@@ -899,11 +900,11 @@ export function textoDesdeHtml(html: string) {
   return entidades(String(html)
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/<(style|script|head|title)\b[\s\S]*?<\/\1>/gi, "")
-    .replace(/<img\b[^>]*>/gi, "")
     .replace(/<a\b[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, (_m, href, txt) => {
-      const url = entidades(href), label = limpio(txt);
+      const url = entidades(href), label = limpio(txt) || entidades((txt.match(/alt="([^"]*)"/) || [])[1] || ""); // V130: enlace con solo una imagen → su alt
       return label && label !== url ? `${label}: ${url}` : url;
     })
+    .replace(/<img\b[^>]*>/gi, "")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(p|div|tr|table|h[1-6]|li)>/gi, "\n")
     .replace(/<\/td>/gi, "   ")
