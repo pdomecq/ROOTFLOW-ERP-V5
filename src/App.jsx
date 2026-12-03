@@ -627,6 +627,7 @@ const Modal = ({ title, children, onClose, size = "max-w-2xl" }) => (
 
 // V111: consejos de uso del ERP en la pantalla de carga (uno al azar, cambia cada 6 s si tarda)
 const CONSEJOS_ERP = [
+  ['⭐', 'El email de cada factura pide una reseña en Google como mucho una vez cada 90 días por cliente. Si a alguno no quieres pedírsela, marca «No pedir reseña» en su ficha.'], // V128
   ['📡', 'Con el IVA mensual, cada factura va a Hacienda por el SII en 4 días hábiles: Contabilidad → Impuestos → «📡 SII» te dice qué falta y lo envía.'], // V127
   ['🗂️', 'Al presentar un modelo (303, 111, 115, 390, 347, 200, cuentas…), sube su PDF en Contabilidad → Impuestos → «Modelos presentados»: queda guardado con quién y cuándo.'], // V126
   ['🏛️', 'Contabilidad → Impuestos (AEAT) te da las casillas del 303, 111 y 115 de cada periodo, los libros de IVA en Excel y los plazos. En «Cierre» están las cuentas anuales para el Registro.'], // V125
@@ -6037,6 +6038,9 @@ const MainApp = () => {
 
   // CRUD
   const handleSave = async (table, form, id = null) => {
+    // V128: la fecha de la última petición de reseña solo la escribe el envío de facturas (portal-cliente);
+    // al guardar la ficha no se reescribe (si no, una ficha abierta antes del envío la dejaría atrás)
+    if (table === 'clientes' && form && 'resena_pedida_at' in form) { const { resena_pedida_at, ...resto } = form; form = resto; }
     // V98: cambiar cómo factura un cliente con cosas a medias descuadra la facturación
     if (table === 'clientes' && id && form.periodicidad_facturacion !== undefined) {
       const ant = clientes.find(c => c.id === id);
@@ -6111,6 +6115,20 @@ const MainApp = () => {
           }
           if (!result.error) {
             alert('⚠️ Cliente guardado, pero la línea de negocio no se ha registrado (se deduce del tipo).\n\nEjecuta el SQL V84 en Supabase.');
+          }
+        }
+        // V128: fallback si faltan las columnas de la reseña de Google en clientes
+        if (result.error && result.error.code === '42703' && table === 'clientes' && (form.no_pedir_resena !== undefined || form.idioma !== undefined)) {
+          const { no_pedir_resena, idioma, ...sinResena } = form;
+          form = sinResena;
+          if (id) {
+            result = await supabase.from(table).update(sinResena).eq('id', id);
+          } else {
+            result = await supabase.from(table).insert(sinResena).select();
+            if (result.data && result.data[0]) newRecordId = result.data[0].id;
+          }
+          if (!result.error) {
+            alert('⚠️ Cliente guardado, pero «No pedir reseña» y el idioma no se han registrado.\n\nEjecuta el SQL V128 en Supabase.');
           }
         }
         // V83: fallback si faltan las columnas de envío de facturas en clientes
@@ -7884,6 +7902,21 @@ ${pedidoLinea ? `^FO260,258
               <input type="checkbox" checked={form.recordatorios_auto !== false} onChange={e => setForm({...form, recordatorios_auto: e.target.checked})} className="w-4 h-4 rounded" />
               Recordarle por email las facturas vencidas (1, 7 y 15 días después del vencimiento)
             </label>
+            {/* V128: petición de reseña de Google en el email de la factura */}
+            <label className="flex items-center gap-2 mt-1 text-xs text-blue-900 cursor-pointer">
+              <input type="checkbox" checked={form.no_pedir_resena === true} onChange={e => setForm({...form, no_pedir_resena: e.target.checked})} className="w-4 h-4 rounded" />
+              No pedir reseña
+            </label>
+            <p className="text-[10px] text-blue-700 mt-0.5 ml-6">
+              Si no está marcada, el email de la factura le pide una reseña en Google como mucho una vez cada 90 días{form.resena_pedida_at ? ` (última vez: ${new Date(form.resena_pedida_at).toLocaleDateString('es-ES')})` : ''}.
+            </p>
+            <Select
+              className="mt-2"
+              label="Idioma del cliente (de momento solo cambia la petición de reseña)"
+              value={form.idioma || 'es'}
+              onChange={e => setForm({...form, idioma: e.target.value})}
+              options={[{ value: 'es', label: 'Español' }, { value: 'en', label: 'English' }]}
+            />
           </div>
 
           {/* V76: Portes / coste de envío por entrega */}
@@ -14860,6 +14893,26 @@ ${transacciones}
                   onBlur={e => { if (e.target.value.trim() !== ajusteSistema('facturas_envio_copia')) guardarAjusteSistema('facturas_envio_copia', e.target.value.trim()); }}
                   placeholder={EMPRESA.email}
                   className="px-2 py-1 rounded-lg border text-xs w-64"
+                />
+              </div>
+              {/* V128: enlace de reseñas de Google (ajuste GOOGLE_REVIEW_URL, el único sitio donde está) */}
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                <span className="text-neutral-600">Enlace de reseñas de Google (botón del email de la factura):</span>
+                <input
+                  key={ajusteSistema('GOOGLE_REVIEW_URL')}
+                  defaultValue={ajusteSistema('GOOGLE_REVIEW_URL')}
+                  onBlur={e => {
+                    const v = e.target.value.trim();
+                    if (v === ajusteSistema('GOOGLE_REVIEW_URL')) return;
+                    if (v && !/^https:\/\/([a-z0-9-]+\.)*(g\.page|google\.[a-z.]+|goo\.gl)\//i.test(v)) {
+                      alert('⚠️ Tiene que ser un enlace de Google que empiece por https:// (g.page, google.com o goo.gl). Sin enlace válido no se pide reseña.');
+                      e.target.value = ajusteSistema('GOOGLE_REVIEW_URL');
+                      return;
+                    }
+                    guardarAjusteSistema('GOOGLE_REVIEW_URL', v);
+                  }}
+                  placeholder="https://g.page/r/…/review"
+                  className="px-2 py-1 rounded-lg border text-xs w-72"
                 />
               </div>
 
