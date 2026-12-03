@@ -767,10 +767,14 @@ async function enviarFactura(supabase: any, facturaId: string, para: string[], c
     const { data: pend } = await supabase.from("facturas").select("id, fecha, fecha_vencimiento, total, estado").eq("cliente_id", cliente.id).in("estado", ["pendiente", "vencida"]).order("fecha");
     const pdf = await pdfFactura(factura, cliente);
     const asunto = `${esRectificativa(factura) ? "Factura rectificativa" : "Factura"} ${factura.id} · RootFlow Hydroponics`; // V87
-    const html = htmlEmailFactura(factura, cliente, token, pend || []);
-    const envio = await enviarResend({ para, copia, asunto, html, adjuntos: [{ filename: `Factura-${factura.id}.pdf`, content: bytesABase64(pdf) }] });
+    // V128: reseña de Google (como mucho una vez cada 90 días por cliente y nunca con «No pedir reseña»)
+    const urlResena = await leerUrlResena(supabase);
+    const resena = tocaPedirResena(factura, cliente, urlResena) ? { url: urlResena as string, idioma: cliente.idioma } : null;
+    const html = htmlEmailFactura(factura, cliente, token, pend || [], resena);
+    const envio = await enviarResend({ para, copia, asunto, html, text: textoDesdeHtml(html), adjuntos: [{ filename: `Factura-${factura.id}.pdf`, content: bytesABase64(pdf) }] });
     await supabase.from("email_log").insert({ destinatarios: para.join(", "), asunto, alerta_id: `factura:${factura.id}`, estado: envio.ok ? "enviado" : "error", respuesta: envio.ok ? JSON.stringify({ id: envio.id, por: usuario || "automatico" }) : envio.error });
     if (!envio.ok) throw new Error(envio.error);
+    if (resena) await supabase.from("clientes").update({ resena_pedida_at: ahora }).eq("id", cliente.id); // V128 (sin la columna, 42703: se ignora)
     const marca: any = { enviada_at: ahora, enviada_a: para.join(", "), envio_error: null };
     let { error: e2 } = await supabase.from("facturas").update(marca).eq("id", facturaId);
     if (e2?.code === "42703") { delete marca.envio_error; await supabase.from("facturas").update(marca).eq("id", facturaId); }
@@ -798,7 +802,7 @@ async function asegurarToken(supabase: any, cliente: any) {
   return data?.portal_token || token;
 }
 
-async function enviarResend({ para, copia, asunto, html, adjuntos }: any) {
+async function enviarResend({ para, copia, asunto, html, text, adjuntos }: any) {
   const key = env("RESEND_API_KEY");
   if (!key) return { ok: false, error: "Falta el secret RESEND_API_KEY en Supabase (Edge Functions → Secrets)" };
   const res = await fetch("https://api.resend.com/emails", {
@@ -811,6 +815,7 @@ async function enviarResend({ para, copia, asunto, html, adjuntos }: any) {
       reply_to: EMPRESA.email,
       subject: asunto,
       html,
+      ...(text ? { text } : {}), // V128: texto plano explícito (solo el email de facturas)
       attachments: adjuntos,
     }),
   });
@@ -837,7 +842,89 @@ const bloqueDomiciliar = (c: any, token: string) => (!pagoTarjetaActivo() || (c?
 const esc = (t: any) => String(t ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" } as any)[ch]);
 const urlPortal = (token: string, facturaId?: string) => `${PORTAL_URL()}?t=${encodeURIComponent(token)}${facturaId ? `&factura=${encodeURIComponent(facturaId)}` : ""}`;
 
-export function htmlEmailFactura(f: any, c: any, token: string, pendientes: any[]) {
+// ==================== V128: PETICIÓN DE RESEÑA DE GOOGLE ====================
+// El enlace está SOLO en el ajuste GOOGLE_REVIEW_URL (ajustes_sistema). Va tal cual a Google: nunca se le añaden
+// parámetros ni el token del área de cliente. Sale como mucho una vez cada 90 días por cliente, nunca si el
+// cliente tiene marcado «No pedir reseña» ni en las rectificativas.
+export const DIAS_ENTRE_RESENAS = 90;
+const HOSTS_GOOGLE = /(^|\.)(g\.page|google\.[a-z.]+|goo\.gl)$/i;
+export function urlResenaValida(u: any): string | null {
+  const s = String(u ?? "").trim();
+  if (!s) return null;
+  try {
+    const x = new URL(s);
+    return x.protocol === "https:" && HOSTS_GOOGLE.test(x.hostname) ? x.toString() : null;
+  } catch {
+    return null;
+  }
+}
+export function tocaPedirResena(f: any, c: any, url: string | null, ahora = new Date()) {
+  if (!url || !c || esRectificativa(f)) return false;
+  if (c.no_pedir_resena === true) return false;
+  const ultima = c.resena_pedida_at ? Date.parse(c.resena_pedida_at) : NaN;
+  return !(Number.isFinite(ultima) && (ahora.getTime() - ultima) < DIAS_ENTRE_RESENAS * 86400000);
+}
+async function leerUrlResena(supabase: any) {
+  const { data } = await supabase.from("ajustes_sistema").select("valor").eq("clave", "GOOGLE_REVIEW_URL").limit(1);
+  return urlResenaValida(data?.[0]?.valor);
+}
+const TEXTOS_RESENA: Record<string, { titulo: string; texto: string; boton: string }> = {
+  es: {
+    titulo: "¿Qué tal nuestros microbrotes?",
+    texto: "Si te gusta trabajar con RootFlow, cuéntalo en Google: qué variedades usas y cómo te llegan. Tu reseña nos ayuda mucho.",
+    boton: "Escribir una reseña en Google",
+  },
+  en: {
+    titulo: "How are our microgreens working for you?",
+    texto: "If you enjoy working with RootFlow, tell others on Google: which varieties you use and how they arrive. Your review helps us a lot.",
+    boton: "Write a Google review",
+  },
+};
+// Botón «a prueba de clientes de correo»: tabla + estilos en línea. En Outlook (Word) el padding del <a> no
+// funciona, así que la celda lleva mso-padding-alt y el <a> mso-padding-alt:0.
+export function bloqueResena(url: string, idioma?: string) {
+  const t = TEXTOS_RESENA[idioma === "en" ? "en" : "es"];
+  const href = esc(url);
+  return `
+    <!-- V128: petición de reseña de Google -->
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;margin:24px 0 0;border-collapse:separate;">
+      <tr>
+        <td style="padding:18px 20px;background-color:#F3F8F4;border:1px solid #D6E7DB;border-radius:10px;font-family:Arial,Helvetica,sans-serif;">
+          <p style="margin:0 0 6px;font-size:16px;line-height:22px;font-weight:bold;color:#0B1D14;">${esc(t.titulo)}</p>
+          <p style="margin:0 0 14px;font-size:14px;line-height:20px;color:#333333;">${esc(t.texto)}</p>
+          <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="border-collapse:separate;">
+            <tr>
+              <td align="center" bgcolor="#E97D35" style="background-color:#E97D35;border-radius:8px;mso-padding-alt:14px 26px;">
+                <a href="${href}" target="_blank" style="display:inline-block;padding:14px 26px;mso-padding-alt:0;font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:20px;font-weight:bold;color:#0B1D14;text-decoration:none;border-radius:8px;"><span style="color:#0B1D14;">${esc(t.boton)}</span></a>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>`;
+}
+
+// V128: versión de texto plano del email (la misma información; los enlaces como «texto: URL»)
+export function textoDesdeHtml(html: string) {
+  const entidades = (s: string) => s.replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+  const limpio = (s: string) => entidades(s.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+  return entidades(String(html)
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<(style|script|head|title)\b[\s\S]*?<\/\1>/gi, "")
+    .replace(/<img\b[^>]*>/gi, "")
+    .replace(/<a\b[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, (_m, href, txt) => {
+      const url = entidades(href), label = limpio(txt);
+      return label && label !== url ? `${label}: ${url}` : url;
+    })
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|tr|table|h[1-6]|li)>/gi, "\n")
+    .replace(/<\/td>/gi, "   ")
+    .replace(/<[^>]+>/g, ""))
+    .split("\n").map((l) => l.replace(/[ \t]+/g, " ").trim()).join("\n")
+    .replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export function htmlEmailFactura(f: any, c: any, token: string, pendientes: any[], resena: { url: string; idioma?: string } | null = null) {
   const fila = (l: string, v: string, extra = "") => `<tr><td style="padding:6px 0;color:#555;${extra}">${l}</td><td style="padding:6px 0;text-align:right;${extra}">${v}</td></tr>`;
   const sepa = c?.sepa_activo && f.metodo_cobro === "sepa_b2b";
   const stripe = c?.stripe_activo && c?.stripe_payment_method_id && String(f.fecha) >= String(c.stripe_domiciliado_at || "9999").slice(0, 7) + "-01"; // V92
@@ -881,7 +968,7 @@ export function htmlEmailFactura(f: any, c: any, token: string, pendientes: any[
       <p style="margin:0 0 12px;">Ahí tienes todas tus facturas (anteriores y nuevas), tus albaranes en PDF, tus pedidos con sus variedades y cantidades, tu histórico y, si lo necesitas, puedes pedir una ampliación de tu pedido fijo.</p>
       <a href="${urlPortal(token)}" style="display:inline-block;background:#F97316;color:#fff;text-decoration:none;font-weight:700;padding:10px 18px;border-radius:8px;">Entrar en mi área de cliente</a>
       <p style="margin:10px 0 0;font-size:12px;color:#888;">Este enlace es personal: no lo compartas fuera de tu equipo.</p>
-    </div>
+    </div>${resena ? bloqueResena(resena.url, resena.idioma) : ""}
     <p style="font-size:14px;margin-top:20px;">Gracias por confiar en RootFlow 🌱<br>Para cualquier duda, responde a este correo o llámanos al ${esc(EMPRESA.telefono)}.</p>
     <p style="margin-top:24px;font-size:12px;color:#888;">${esc(EMPRESA.nombre)} · CIF ${esc(EMPRESA.cif)} · ${esc(EMPRESA.direccion)}, ${esc(EMPRESA.cp)} ${esc(EMPRESA.ciudad)} · ${esc(EMPRESA.email)}</p>
   </div></body></html>`;
