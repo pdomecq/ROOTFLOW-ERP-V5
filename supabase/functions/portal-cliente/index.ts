@@ -64,6 +64,7 @@ const EMPRESA = {
   iban: "ES58 0182 4015 6002 0261 4010",
   banco: "BBVA",
   swift: "BBVAESMMXXX",
+  instagram: "https://www.instagram.com/rootflow_es", // V128
 };
 const LOGO_URL = "https://www.rootflow.es/lovable-uploads/70262e87-198c-4788-b2e9-7b89bef45202.png";
 const env = (k: string) => (typeof Deno !== "undefined" ? Deno.env.get(k) : undefined) || "";
@@ -868,45 +869,32 @@ async function leerUrlResena(supabase: any) {
   const { data } = await supabase.from("ajustes_sistema").select("valor").eq("clave", "GOOGLE_REVIEW_URL").limit(1);
   return urlResenaValida(data?.[0]?.valor);
 }
-const TEXTOS_RESENA: Record<string, { titulo: string; texto: string; boton: string }> = {
-  es: {
-    titulo: "¿Qué tal nuestros microbrotes?",
-    texto: "Si te gusta trabajar con RootFlow, cuéntalo en Google: qué variedades usas y cómo te llegan. Tu reseña nos ayuda mucho.",
-    boton: "Escribir una reseña en Google",
-  },
-  en: {
-    titulo: "How are our microgreens working for you?",
-    texto: "If you enjoy working with RootFlow, tell others on Google: which varieties you use and how they arrive. Your review helps us a lot.",
-    boton: "Write a Google review",
-  },
+// V128 (revisado): nada de bloque grande; una línea pequeña y discreta antes de la firma con el logo de Google y
+// ★★★★★ («Déjanos tu opinión en Google…», solo cuando toca pedir reseña) y el logo de Instagram (siempre).
+// Los iconos son PNG servidos desde el ERP (public/), como los de Stripe; si el cliente bloquea las imágenes
+// quedan las estrellas y el texto, que también son el enlace.
+const LOGO_GOOGLE = "https://rootflow-erp.vercel.app/email-google.png";
+const LOGO_INSTAGRAM = "https://rootflow-erp.vercel.app/email-instagram.png";
+const TEXTOS_RESENA: Record<string, string> = {
+  es: "Déjanos tu opinión en Google, nos ayuda mucho",
+  en: "Leave us a Google review, it helps us a lot",
 };
-// Botón «a prueba de clientes de correo»: tabla + estilos en línea. En Outlook (Word) el padding del <a> no
-// funciona, así que la celda lleva mso-padding-alt y el <a> mso-padding-alt:0.
-export function bloqueResena(url: string, idioma?: string) {
-  const t = TEXTOS_RESENA[idioma === "en" ? "en" : "es"];
-  const href = esc(url);
+export function lineaResenaInstagram(resena: { url: string; idioma?: string } | null) {
+  const enlace = (href: string, contenido: string, extra = "") => `<a href="${esc(href)}" target="_blank" style="color:#666666;text-decoration:none;${extra}">${contenido}</a>`;
+  const icono = (src: string) => `<img src="${src}" width="16" height="16" alt="" style="vertical-align:middle;border:0;">`;
+  const partes: string[] = [];
+  if (resena) partes.push(enlace(resena.url, `${icono(LOGO_GOOGLE)}&nbsp;<span style="color:#F4B400;font-size:14px;letter-spacing:1px;">&#9733;&#9733;&#9733;&#9733;&#9733;</span>&nbsp;${esc(TEXTOS_RESENA[resena.idioma === "en" ? "en" : "es"])}`));
+  const ig = String(EMPRESA.instagram || "");
+  if (ig) partes.push(enlace(ig, `${icono(LOGO_INSTAGRAM)}&nbsp;@${esc(ig.split("/").filter(Boolean).pop())}`, "white-space:nowrap;"));
+  if (!partes.length) return "";
   return `
-    <!-- V128: petición de reseña de Google -->
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;margin:24px 0 0;border-collapse:separate;">
-      <tr>
-        <td style="padding:18px 20px;background-color:#F3F8F4;border:1px solid #D6E7DB;border-radius:10px;font-family:Arial,Helvetica,sans-serif;">
-          <p style="margin:0 0 6px;font-size:16px;line-height:22px;font-weight:bold;color:#0B1D14;">${esc(t.titulo)}</p>
-          <p style="margin:0 0 14px;font-size:14px;line-height:20px;color:#333333;">${esc(t.texto)}</p>
-          <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="border-collapse:separate;">
-            <tr>
-              <td align="center" bgcolor="#E97D35" style="background-color:#E97D35;border-radius:8px;mso-padding-alt:14px 26px;">
-                <a href="${href}" target="_blank" style="display:inline-block;padding:14px 26px;mso-padding-alt:0;font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:20px;font-weight:bold;color:#0B1D14;text-decoration:none;border-radius:8px;"><span style="color:#0B1D14;">${esc(t.boton)}</span></a>
-              </td>
-            </tr>
-          </table>
-        </td>
-      </tr>
-    </table>`;
+    <!-- V128: reseña en Google e Instagram -->
+    <p style="margin:18px 0 0;font-size:13px;line-height:22px;color:#666666;font-family:Arial,Helvetica,sans-serif;">${partes.join('<span style="color:#cccccc;">&nbsp;&nbsp;·&nbsp;&nbsp;</span>')}</p>`;
 }
 
 // V128: versión de texto plano del email (la misma información; los enlaces como «texto: URL»)
 export function textoDesdeHtml(html: string) {
-  const entidades = (s: string) => s.replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+  const entidades = (s: string) => s.replace(/&nbsp;/g, " ").replace(/&#(\d+);/g, (_m, n) => String.fromCodePoint(Number(n))).replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
   const limpio = (s: string) => entidades(s.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
   return entidades(String(html)
     .replace(/<!--[\s\S]*?-->/g, "")
@@ -968,7 +956,7 @@ export function htmlEmailFactura(f: any, c: any, token: string, pendientes: any[
       <p style="margin:0 0 12px;">Ahí tienes todas tus facturas (anteriores y nuevas), tus albaranes en PDF, tus pedidos con sus variedades y cantidades, tu histórico y, si lo necesitas, puedes pedir una ampliación de tu pedido fijo.</p>
       <a href="${urlPortal(token)}" style="display:inline-block;background:#F97316;color:#fff;text-decoration:none;font-weight:700;padding:10px 18px;border-radius:8px;">Entrar en mi área de cliente</a>
       <p style="margin:10px 0 0;font-size:12px;color:#888;">Este enlace es personal: no lo compartas fuera de tu equipo.</p>
-    </div>${resena ? bloqueResena(resena.url, resena.idioma) : ""}
+    </div>${lineaResenaInstagram(resena)}
     <p style="font-size:14px;margin-top:20px;">Gracias por confiar en RootFlow 🌱<br>Para cualquier duda, responde a este correo o llámanos al ${esc(EMPRESA.telefono)}.</p>
     <p style="margin-top:24px;font-size:12px;color:#888;">${esc(EMPRESA.nombre)} · CIF ${esc(EMPRESA.cif)} · ${esc(EMPRESA.direccion)}, ${esc(EMPRESA.cp)} ${esc(EMPRESA.ciudad)} · ${esc(EMPRESA.email)}</p>
   </div></body></html>`;
