@@ -753,6 +753,7 @@ const CONSEJOS_ERP = [
   ['💳', 'Un cobro con el TPV puede pagar varias facturas a la vez: el ERP busca la combinación que suma la remesa.'],
   ['📒', 'Tesorería → Contabilizar el banco deja la cuenta 572 igual que el BBVA: arregla primero lo marcado en rojo y luego «Contabilizar lo propuesto».'],
   ['📥', 'Sube la foto o el PDF de una factura de proveedor en Gastos → Facturas recibidas: la IA la lee y deja el gasto casi relleno.'],
+  ['📷', 'Desde el Dashboard, en Accesos rápidos, subes una factura de proveedor (o en el móvil le haces una foto) sin entrar en Gastos: la IA la lee y la deja en Facturas recibidas para registrarla.'], // V136
   ['💡', 'Base, IVA y retención de un gasto salen del desglose de la factura: si lleva retención (alquiler, gestoría), rellénala y va sola a la 4751.'],
   ['🤝', '¿Lo pagó un socio de su bolsillo? Pon la forma de pago «Pagado por …» y queda como deuda con él (cuenta 551).'],
   ['💳', 'Lo pagado con la tarjeta de empresa ponlo como «Tarjeta empresa»: así el río de caja enseña en qué se gastó de verdad.'],
@@ -1126,6 +1127,7 @@ const MainApp = () => {
   const [filtroGastosMes, setFiltroGastosMes] = useState('todos');
   const [selectedGastos, setSelectedGastos] = useState([]);
   const [subiendoFacturas, setSubiendoFacturas] = useState(false); // V85: bandeja de facturas recibidas
+  const [subidaRapida, setSubidaRapida] = useState(null); // V136: resultado de la última subida desde los accesos rápidos del Dashboard
   const [iaFacturas, setIaFacturas] = useState(null); // V87: ¿está la clave de la IA en leer-factura? (null = sin comprobar)
   
   // Selección múltiple para todas las secciones
@@ -2933,6 +2935,17 @@ const MainApp = () => {
     setSubiendoFacturas(false);
     refetchFacturasRecibidas();
     if (fallos.length) alert(`${ok ? `✅ ${ok} factura(s) leída(s).\n\n` : ''}❌ Con problemas:\n${fallos.join('\n')}\n\nLas que se subieron quedan en la bandeja para rellenarlas a mano.`);
+    return { ok, fallos }; // V136: para el aviso de los accesos rápidos del Dashboard
+  };
+
+  // V136: subir facturas desde los accesos rápidos del Dashboard (archivo o foto del móvil). Las fotos se reducen como en
+  // BotonFoto (la IA admite hasta 5 MB) y al terminar el Dashboard dice cuántas se han leído y cuántas quedan por registrar.
+  const subirFacturasDashboard = async (files) => {
+    if (!files.length || subiendoFacturas) return;
+    setSubidaRapida(null);
+    const lista = await Promise.all(files.map(f => comprimirFoto(f)));
+    const r = await subirFacturasRecibidas(lista);
+    if (r) setSubidaRapida({ ok: r.ok, fallos: r.fallos.length });
   };
 
   // V87: proveedor por el email del remitente (mismo email o mismo dominio, salvo correos genéricos)
@@ -3042,6 +3055,8 @@ const MainApp = () => {
     if (activeSection !== 'gastos' || !hayFacturasNuevas) return;
     invocarFuncion('leer-factura', { accion: 'procesar_pendientes' }).then(() => refetchFacturasRecibidas());
   }, [activeSection, hayFacturasNuevas]);
+  // V136: el aviso «✅ N leídas» de los accesos rápidos solo vale mientras sigues en el Dashboard
+  useEffect(() => { if (activeSection !== 'dashboard') setSubidaRapida(null); }, [activeSection]);
 
   const renderBandejaFacturas = () => {
     const visibles = facturasRecibidas
@@ -12466,9 +12481,11 @@ ${pedidoLinea ? `^FO260,258
     const COLOR_TRAMO = { al_dia: 'bg-emerald-500', '1_15': 'bg-amber-400', '16_30': 'bg-orange-500', mas_30: 'bg-red-600' };
 
     return (
-      <div className="space-y-6">
+      // V136: columna flex (antes space-y-6) para que en el móvil los accesos rápidos suban justo debajo del saludo
+      // (max-md:order-first en la cabecera y max-md:-order-1 en los accesos); en el ordenador, el orden de siempre
+      <div className="flex flex-col gap-6">
         {/* ============ HEADER ============ */}
-        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 max-md:order-first">
           <div>
             <p className="text-sm text-neutral-500 font-medium capitalize">
               {ahora.toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}
@@ -13046,9 +13063,32 @@ ${pedidoLinea ? `^FO260,258
         })()}
 
         {/* ============ ACCESOS RÁPIDOS ============ */}
-        <Card className="p-5">
-          <h3 className="text-lg font-bold text-neutral-900 mb-4">⚡ Accesos rápidos</h3>
-          <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-3">
+        {/* V136: «Subir factura» (PDF o foto, la lee la IA y queda en Gastos → Facturas recibidas) y, en el móvil, «Foto factura»
+            con la cámara. data-rf-no: los accesos rápidos no se pliegan (src/plegables.js), siempre a la vista.
+            En el móvil (< 768 px) van arriba, justo debajo del saludo, y en 4 columnas más pequeñas para no tapar las cifras. */}
+        <Card className="p-4 md:p-5 max-md:-order-1" data-rf-no>
+          <h3 className="text-base md:text-lg font-bold text-neutral-900 mb-3 md:mb-4">⚡ Accesos rápidos</h3>
+          <div className={`grid grid-cols-4 ${puedeVer('gastos') ? 'lg:grid-cols-7' : 'lg:grid-cols-6'} gap-2 md:gap-3`}>
+            {puedeVer('gastos') && (
+              <>
+                <label className={`md:hidden group flex flex-col items-center gap-1.5 p-2 bg-orange-50 border border-orange-300 rounded-xl transition-all cursor-pointer active:bg-orange-100 ${subiendoFacturas ? 'opacity-60 pointer-events-none' : ''}`}>
+                  <div className="p-2.5 rounded-xl bg-gradient-to-br from-orange-500 to-rose-500 text-white shadow-md">
+                    {subiendoFacturas ? <Loader2 size={22} className="animate-spin" /> : <Camera size={22} />}
+                  </div>
+                  <span className="text-[11px] font-semibold text-neutral-700 text-center leading-tight">{subiendoFacturas ? 'Leyendo…' : 'Foto factura'}</span>
+                  <input type="file" accept="image/*" capture="environment" className="hidden" disabled={subiendoFacturas}
+                    onChange={e => { const fs = Array.from(e.target.files || []); e.target.value = ''; subirFacturasDashboard(fs); }} />
+                </label>
+                <label className={`group flex flex-col items-center gap-1.5 md:gap-2 p-2 md:p-4 bg-neutral-50 hover:bg-white border border-neutral-200 hover:border-orange-300 rounded-xl md:rounded-2xl transition-all hover:shadow-lg hover:scale-105 cursor-pointer ${subiendoFacturas ? 'opacity-60 pointer-events-none' : ''}`}>
+                  <div className="p-2.5 md:p-3 rounded-xl md:rounded-2xl bg-gradient-to-br from-orange-400 to-orange-600 text-white shadow-md group-hover:shadow-lg transition-shadow">
+                    {subiendoFacturas ? <Loader2 size={22} className="animate-spin" /> : <Upload size={22} />}
+                  </div>
+                  <span className="text-[11px] md:text-xs font-semibold text-neutral-700 text-center leading-tight">{subiendoFacturas ? 'Leyendo…' : 'Subir factura'}</span>
+                  <input type="file" multiple accept="application/pdf,image/jpeg,image/png,image/webp" className="hidden" disabled={subiendoFacturas}
+                    onChange={e => { const fs = Array.from(e.target.files || []); e.target.value = ''; subirFacturasDashboard(fs); }} />
+                </label>
+              </>
+            )}
             {[
               { label: 'Nuevo pedido', icon: ShoppingCart, color: 'from-orange-400 to-orange-600', section: 'pedidos', modal: 'pedido' },
               { label: 'Nueva muestra', icon: Sparkles, color: 'from-amber-400 to-amber-600', section: 'crm', modal: null },
@@ -13068,16 +13108,37 @@ ${pedidoLinea ? `^FO260,258
                       setTimeout(() => setShowModal(acc.modal), 100);
                     }
                   }}
-                  className="group flex flex-col items-center gap-2 p-4 bg-neutral-50 hover:bg-white border border-neutral-200 hover:border-orange-300 rounded-2xl transition-all hover:shadow-lg hover:scale-105"
+                  className="group flex flex-col items-center gap-1.5 md:gap-2 p-2 md:p-4 bg-neutral-50 hover:bg-white border border-neutral-200 hover:border-orange-300 rounded-xl md:rounded-2xl transition-all hover:shadow-lg hover:scale-105"
                 >
-                  <div className={`p-3 rounded-2xl bg-gradient-to-br ${acc.color} text-white shadow-md group-hover:shadow-lg transition-shadow`}>
+                  <div className={`p-2.5 md:p-3 rounded-xl md:rounded-2xl bg-gradient-to-br ${acc.color} text-white shadow-md group-hover:shadow-lg transition-shadow`}>
                     <Icon size={22} />
                   </div>
-                  <span className="text-xs font-semibold text-neutral-700 text-center leading-tight">{acc.label}</span>
+                  <span className="text-[11px] md:text-xs font-semibold text-neutral-700 text-center leading-tight">{acc.label}</span>
                 </button>
               );
             })}
           </div>
+          {/* V136: cómo ha ido la subida y cuántas facturas recibidas quedan por registrar (mismas que la bandeja de Gastos) */}
+          {puedeVer('gastos') && (() => {
+            const porRegistrar = facturasRecibidas.filter(f => ['nueva', 'pendiente', 'error', 'duplicada'].includes(f.estado)).length;
+            if (!subiendoFacturas && !subidaRapida && !porRegistrar) return null;
+            const s = (n) => (n === 1 ? '' : 's');
+            return (
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl border border-orange-200 bg-orange-50 text-sm text-orange-900">
+                <span className="font-semibold">
+                  {subiendoFacturas ? '⏳ Leyendo con la IA, tarda unos segundos por factura…' : [
+                    subidaRapida?.ok > 0 && `✅ ${subidaRapida.ok} factura${s(subidaRapida.ok)} leída${s(subidaRapida.ok)}.`,
+                    subidaRapida?.fallos > 0 && `⚠️ ${subidaRapida.fallos} con problemas.`,
+                    porRegistrar > 0 ? `📥 ${porRegistrar} factura${s(porRegistrar)} recibida${s(porRegistrar)} por registrar.` : '✅ No queda ninguna por registrar.',
+                  ].filter(Boolean).join(' ')}
+                </span>
+                {!subiendoFacturas && porRegistrar > 0 && (
+                  <button type="button" onClick={() => { setSubidaRapida(null); setGastosTab('gastos'); setActiveSection('gastos'); }}
+                    className="px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold">Revisar y registrar →</button>
+                )}
+              </div>
+            );
+          })()}
         </Card>
       </div>
     );
