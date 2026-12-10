@@ -107,7 +107,7 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 
 - ✅ (V134) **Carga inicial**: el código de arranque baja de 2,7 MB a 1,74 MB (Excel, ZIP y gráficos se descargan al usarlos) y las etiquetas ya no traen su ZPL (2,9 MB menos de datos al entrar). Queda por hacer, si hiciera falta: que cada sección lea sus tablas al abrirla (hoy se leen las 69 al entrar, ~1,2 MB).
 - ✅ (10-dic) **30 tablas sin tiempo real**: SQL `ROOTFLOW-SQL-V134-REALTIME.sql` ejecutado con la V134 ya en producción; las 69 tablas del ERP están en `supabase_realtime`. Queda comprobar en el uso diario que lo que guarda uno le aparece a los demás en unos segundos.
-- **Pantalla de carga**: tiene un mínimo de 5 s a propósito (V112, para leer el consejo; botón «Entrar ya»). Si se quiere entrar antes, bajarlo a 2 s o quitarlo.
+- ✅ (V135) **Pantalla de carga**: el mínimo baja de 5 s (V112) a 2 s; sigue el botón «Entrar ya».
 - **Bloques plegables (V133)**: ver en el uso diario si algún recuadro debería empezar abierto y marcarlo con `data-rf-abierto`.
 
 ## 8. Ideas aparcadas (no pedidas todavía)
