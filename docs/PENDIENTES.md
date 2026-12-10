@@ -16,7 +16,7 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 
 - ✅ (10-dic) SQL V131 ejecutado (último acceso, historial limpio, `ajustes_sistema.created_at`, tabla `cliente_contactos`).
 - El proyecto está en el **plan gratuito** con el servidor más pequeño (Nano, 0,5 GB) y **sin copias de seguridad** (solo existen desde el plan Pro, 25 $/mes, con 7 días de copias diarias). Si el aviso vuelve a salir o el ERP va lento: pasar la organización a **Pro** y después, a mano, Settings → Compute and Disk → **Nano → Micro** (no se cambia solo; ~2 min sin servicio). El otro proyecto de la organización («Hunt Trip Colorado») está en pausa y no cuesta; reactivado con Pro serían 10 $/mes más.
-- 30 tablas que el ERP lee con `useRealtime` no están en la publicación `supabase_realtime` (pedidos, facturas, clientes, gastos, user_profiles…): sus cambios no llegan en vivo a las otras sesiones hasta recargar. No se añaden mientras el servidor vaya justo.
+- 30 tablas que el ERP lee con `useRealtime` no estaban en la publicación `supabase_realtime`: el SQL V134 las añade (ver 7). La V134 quita además la carga que más pesaba (la ZPL de las etiquetas, 2,9 MB cada vez que se abría el ERP) y agrupa las relecturas del tiempo real.
 
 ## 1. 🟠 Seguridad: lo que queda tras la V104
 
@@ -105,8 +105,9 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 
 ## 7. 🟡 Rendimiento y limpieza (propuesto el 10-dic con la V133)
 
-- **Carga inicial pesada**: el ERP baja 2,7 MB de JavaScript (740 KB comprimido) y abre 69 tablas con `useRealtime` al entrar, aunque solo se mire el Dashboard. En el móvil con datos se nota. Mejoras: cargar `xlsx`, `jszip` y los gráficos solo cuando se usan (`import()`), y que cada sección lea sus tablas al abrirla.
-- **30 tablas sin tiempo real** (ver 0b): lo que cambia otro usuario no se ve hasta recargar (ahora hay botón 🔄 en el móvil). Añadirlas a `supabase_realtime` con un SQL.
+- ✅ (V134) **Carga inicial**: el código de arranque baja de 2,7 MB a 1,74 MB (Excel, ZIP y gráficos se descargan al usarlos) y las etiquetas ya no traen su ZPL (2,9 MB menos de datos al entrar). Queda por hacer, si hiciera falta: que cada sección lea sus tablas al abrirla (hoy se leen las 69 al entrar, ~1,2 MB).
+- **30 tablas sin tiempo real**: el SQL `ROOTFLOW-SQL-V134-REALTIME.sql` las añade a `supabase_realtime`. ⚠️ Ejecutarlo **con la V134 ya en producción** (la V133 relee la tabla entera en cada aviso). Después, comprobar en el uso diario que lo que guarda uno le aparece a los demás en unos segundos.
+- **Pantalla de carga**: tiene un mínimo de 5 s a propósito (V112, para leer el consejo; botón «Entrar ya»). Si se quiere entrar antes, bajarlo a 2 s o quitarlo.
 - **Bloques plegables (V133)**: ver en el uso diario si algún recuadro debería empezar abierto y marcarlo con `data-rf-abierto`.
 
 ## 8. Ideas aparcadas (no pedidas todavía)
