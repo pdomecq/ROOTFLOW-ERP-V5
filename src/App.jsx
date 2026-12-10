@@ -125,6 +125,10 @@ const AuthProvider = ({ children }) => {
   const [userProfile, setUserProfile] = useState(null);
   const [loading, setLoading] = useState(true);
 
+  // V131: el perfil se lee de user_profiles (la tabla antigua `usuarios` está vacía: se consultaba en cada
+  // renovación del token y no devolvía nada) y solo al entrar o cambiar de usuario. En las renovaciones del token
+  // (cada hora y al volver a la pestaña) se mantiene el mismo objeto `user` para no repintar todo el ERP.
+  const perfilDeRef = useRef(null); // V131: id del usuario cuyo perfil ya está cargado
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
       setUser(session?.user ?? null);
@@ -132,18 +136,20 @@ const AuthProvider = ({ children }) => {
       setLoading(false);
     });
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      setUser(session?.user ?? null);
-      if (session?.user) fetchUserProfile(session.user.id);
-      else setUserProfile(null);
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      const nuevo = session?.user ?? null;
+      setUser(prev => (prev && nuevo && prev.id === nuevo.id && event !== 'USER_UPDATED') ? prev : nuevo);
+      if (!nuevo) { perfilDeRef.current = null; setUserProfile(null); }
+      else if (perfilDeRef.current !== nuevo.id || event === 'USER_UPDATED') fetchUserProfile(nuevo.id);
     });
 
     return () => subscription.unsubscribe();
   }, []);
 
   const fetchUserProfile = async (userId) => {
-    const { data } = await supabase.from('usuarios').select('*').eq('id', userId).single();
-    setUserProfile(data);
+    perfilDeRef.current = userId;
+    const { data } = await supabase.from('user_profiles').select('*').eq('id', userId).maybeSingle();
+    if (data) setUserProfile(data);
   };
 
   const validateEmail = (email) => {
@@ -162,11 +168,9 @@ const AuthProvider = ({ children }) => {
     if (!validateEmail(email)) {
       return { data: null, error: { message: `Solo se permiten emails de @${ALLOWED_DOMAIN}` } };
     }
-    const { data, error } = await supabase.auth.signUp({ email, password });
-    if (data?.user && !error) {
-      await supabase.from('usuarios').insert({ id: data.user.id, email, nombre, rol: 'socio' });
-    }
-    return { data, error };
+    // V131: el perfil (user_profiles, desactivado hasta que un administrador lo active) lo crea el trigger
+    // handle_new_user con el nombre de los metadatos; antes el nombre se perdía y se insertaba en la tabla vieja `usuarios`.
+    return await supabase.auth.signUp({ email, password, options: { data: { nombre } } });
   };
 
   const signOut = () => supabase.auth.signOut();
@@ -934,7 +938,7 @@ const MainApp = () => {
   useEffect(() => {
     if (activeSection !== 'ajustes') return;
     if (ajustesTab === 'historial') cargarHistorial(false);
-    if (ajustesTab === 'usuarios') cargarAccesos();
+    if (ajustesTab === 'usuarios') { cargarAccesos(); refetchUserProfiles(); } // V131: user_profiles no va en tiempo real: se relee al abrir
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSection, ajustesTab, historialFiltros]);
   const [tesoHorizonte, setTesoHorizonte] = useState(60); // V107: días de previsión en Tesorería
@@ -3561,11 +3565,13 @@ const MainApp = () => {
   const [currentUser, setCurrentUser] = useState(null);
   const [currentUserProfile, setCurrentUserProfile] = useState(null);
 
+  const usuarioCargadoRef = useRef(null); // V131: id del usuario cuyo perfil ya se ha leído
   useEffect(() => {
     const getUser = async () => {
       const { data: { user } } = await supabase.auth.getUser();
       setCurrentUser(user);
-      
+      usuarioCargadoRef.current = user?.id || null;
+
       if (user) {
         const { data: profile } = await supabase
           .from('user_profiles')
@@ -3586,24 +3592,47 @@ const MainApp = () => {
           setCurrentUserProfile(newProfile);
         }
         
-        // Actualizar último login (V105: la columna existe desde el SQL V105; sin él, el error se ignora)
-        await supabase.from('user_profiles').update({ last_login: new Date().toISOString() }).eq('id', user.id);
-        refetchUserProfiles?.();
+        // V131: el «último acceso» ya no se escribe aquí (lo apunta el efecto de actividad de abajo)
       }
     };
-    
+
     getUser();
-    
-    // Escuchar cambios de autenticación
+
+    // Escuchar cambios de autenticación.
+    // V131: antes cada evento (renovación del token cada hora, volver a la pestaña…) releía el usuario y su perfil,
+    // escribía last_login, lo apuntaba en el historial y recargaba todos los perfiles: ~200 escrituras al día y el
+    // «último acceso» marcaba la última renovación del token, no el último uso. Ahora solo si cambia el usuario.
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
-      setCurrentUser(session?.user || null);
-      if (session?.user) {
-        getUser();
-      }
+      const nuevo = session?.user || null;
+      if (event === 'INITIAL_SESSION') return; // ya lo lee getUser() al montar
+      if (!nuevo) { usuarioCargadoRef.current = null; setCurrentUser(null); return; }
+      if (event !== 'USER_UPDATED' && usuarioCargadoRef.current === nuevo.id) return; // misma sesión: renovación del token o vuelta a la pestaña
+      usuarioCargadoRef.current = nuevo.id;
+      getUser();
     });
-    
+
     return () => subscription.unsubscribe();
   }, []);
+
+  // V131: «último acceso» = última vez que alguien usa el ERP: al entrar, al volver a la pestaña o al tocar algo,
+  // como mucho una escritura cada 10 minutos (una pestaña abierta sin usar no cuenta). El historial ya no la apunta (SQL V131).
+  const ultimaActividadRef = useRef(0);
+  useEffect(() => {
+    const uid = currentUser?.id;
+    if (!uid) return;
+    const apuntarActividad = () => {
+      if (document.visibilityState === 'hidden') return;
+      const ahora = Date.now();
+      if (ahora - ultimaActividadRef.current < 10 * 60 * 1000) return;
+      ultimaActividadRef.current = ahora;
+      supabase.from('user_profiles').update({ last_login: new Date(ahora).toISOString() }).eq('id', uid)
+        .then(({ error }) => { if (error) console.warn('Último acceso no guardado:', error.message); });
+    };
+    apuntarActividad();
+    const eventos = ['pointerdown', 'keydown', 'visibilitychange'];
+    eventos.forEach(ev => document.addEventListener(ev, apuntarActividad, { passive: true }));
+    return () => eventos.forEach(ev => document.removeEventListener(ev, apuntarActividad));
+  }, [currentUser?.id]);
 
   // Actualizar perfil de usuario
   const actualizarPerfil = async (updates) => {
@@ -7447,24 +7476,31 @@ ${pedidoLinea ? `^FO260,258
         for (const c of contactosAdicionales) {
           // Solo guardar si tiene al menos nombre
           if (!c.nombre.trim()) continue;
-          
+
+          let error;
           if (c._existe && c.id) {
-            await supabase.from('cliente_contactos').update({
+            ({ error } = await supabase.from('cliente_contactos').update({
               nombre: c.nombre,
               cargo: c.cargo,
               email: c.email,
               telefono: c.telefono,
               notas: c.notas,
-            }).eq('id', c.id);
+            }).eq('id', c.id));
           } else {
-            await supabase.from('cliente_contactos').insert({
+            ({ error } = await supabase.from('cliente_contactos').insert({
               cliente_id: clienteId,
               nombre: c.nombre,
               cargo: c.cargo,
               email: c.email,
               telefono: c.telefono,
               notas: c.notas,
-            });
+            }));
+          }
+          // V131: la tabla no existía en esta base de datos y los contactos se perdían sin avisar
+          if (error) {
+            const falta = error.code === '42P01' || error.code === 'PGRST205' || /does not exist|schema cache/i.test(error.message || '');
+            alert(falta ? '⚠️ Los contactos adicionales no se han guardado: ejecuta el SQL V131 en Supabase.' : '❌ No se pudo guardar el contacto ' + c.nombre + ': ' + error.message);
+            break;
           }
         }
         refetchClienteContactos();
@@ -12197,7 +12233,7 @@ ${pedidoLinea ? `^FO260,258
     // Saludo dinámico
     const horaNum = ahora.getHours();
     const saludo = horaNum < 12 ? 'Buenos días' : horaNum < 20 ? 'Buenas tardes' : 'Buenas noches';
-    const nombreUsuario = userProfile?.nombre?.split(' ')[0] || 'equipo';
+    const nombreUsuario = (currentUserProfile || userProfile)?.nombre?.split(' ')[0] || 'equipo'; // V131: antes leía la tabla vieja `usuarios` (vacía) y siempre decía «equipo»
     const pctTxt = (n) => (n == null ? '—' : `${(n * 100).toFixed(0)} %`);
     const Variacion = ({ v }) => v == null ? null : (
       <span className={`text-xs font-bold px-2 py-0.5 rounded-full ${v >= 0 ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>{v >= 0 ? '↑' : '↓'} {Math.abs(v).toFixed(0)} %</span>
@@ -30036,6 +30072,18 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
     if (texto) registrarAuditoria('ACTUALIZAR', 'permisos', perfil.id, null, cambios, texto);
     return true;
   };
+  // V131: «hace 5 min», «hoy 9:40», «ayer 18:02», «28/11/26 10:15»
+  const textoUltimoAcceso = (iso) => {
+    if (!iso) return null;
+    const d = new Date(iso), min = Math.round((Date.now() - d.getTime()) / 60000);
+    const hora = d.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+    const dia = (x) => x.toLocaleDateString('sv-SE');
+    if (min < 15) return { texto: 'ahora mismo', ahora: true };
+    if (min < 60) return { texto: `hace ${min} min` };
+    if (dia(d) === dia(new Date())) return { texto: `hoy ${hora}` };
+    if (dia(d) === dia(new Date(Date.now() - 86400000))) return { texto: `ayer ${hora}` };
+    return { texto: `${d.toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit', year: '2-digit' })} ${hora}` };
+  };
   const renderUsuariosAjustes = () => {
     const sinSQL = userProfiles.length > 0 && !('permisos' in userProfiles[0]);
     const orden = [...userProfiles].sort((a, b) => (a.activo === false ? 0 : 1) - (b.activo === false ? 0 : 1) || String(a.nombre || a.email).localeCompare(String(b.nombre || b.email)));
@@ -30055,6 +30103,9 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
           const propios = Array.isArray(perfil.permisos);
           const secciones = seccionesDePerfil(perfil);
           const editable = soyAdmin && !sinSQL;
+          // V131: antes salía la última vez que escribió la contraseña (Nico: julio) o la última renovación del token
+          const uso = yo ? { texto: 'ahora mismo', ahora: true } : textoUltimoAcceso(perfil.last_login);
+          const contrasena = acceso?.ultimo_acceso ? `Último inicio de sesión con contraseña: ${new Date(acceso.ultimo_acceso).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' })}` : '';
           return (
             <Card key={perfil.id} className={`p-4 ${perfil.activo === false ? 'border-2 border-amber-300 bg-amber-50/40' : ''}`}>
               <div className="flex flex-wrap items-start justify-between gap-3">
@@ -30063,7 +30114,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
                   <div className="min-w-0">
                     <p className="font-bold">{perfil.nombre || 'Sin nombre'} {yo && <span className="text-xs text-neutral-400">(tú)</span>}</p>
                     <p className="text-xs text-neutral-500 break-all">{perfil.email}</p>
-                    <p className="text-xs text-neutral-400">Último acceso: {acceso?.ultimo_acceso ? new Date(acceso.ultimo_acceso).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' }) : perfil.last_login ? new Date(perfil.last_login).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' }) : '—'}{acceso?.alta ? ` · alta ${formatDate(acceso.alta)}` : ''}</p>
+                    <p className="text-xs text-neutral-500" title={contrasena}>{uso?.ahora ? <span className="text-green-700 font-semibold">● En el ERP ahora</span> : <>Último acceso: {uso?.texto || 'nunca'}</>}{acceso?.alta ? ` · alta ${formatDate(acceso.alta)}` : ''}</p>
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -30134,12 +30185,42 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
     if (/^\d{4}-\d{2}-\d{2}$/.test(t)) return formatDate(t);
     return t.length > 140 ? t.slice(0, 140) + '…' : t;
   };
+  // V131: nombre legible del registro (antes salía «Productos · 37» o el código interno del asiento)
+  const nombreRegistroHistorial = (log) => {
+    const id = String(log.registro_id ?? '');
+    const n = log.datos_nuevos || {}, a = log.datos_anteriores || {};
+    const v = (k) => n[k] ?? a[k];
+    const buscar = (lista) => (lista || []).find(x => String(x.id) === id);
+    const cli = (cid) => (cid === undefined || cid === null) ? '' : (clientes.find(c => String(c.id) === String(cid))?.nombre || '');
+    const prod = (pid) => (pid === undefined || pid === null) ? '' : (productos.find(p => String(p.id) === String(pid))?.nombre || '');
+    switch (log.tabla) {
+      case 'productos': return buscar(productos)?.nombre || v('nombre') || '';
+      case 'clientes': return buscar(clientes)?.nombre || v('nombre') || '';
+      case 'proveedores': return buscar(proveedores)?.nombre || v('nombre') || '';
+      case 'variedades': return buscar(variedades)?.nombre || v('nombre') || '';
+      case 'materiales': return buscar(materialesV88)?.nombre || v('nombre') || '';
+      case 'pedidos': return cli(buscar(pedidos)?.cliente_id ?? v('cliente_id'));
+      case 'pedidos_recurrentes': return cli(buscar(pedidosRecurrentes)?.cliente_id ?? v('cliente_id'));
+      case 'albaranes': return cli(buscar(albaranes)?.cliente_id ?? v('cliente_id'));
+      case 'facturas': return cli(buscar(facturas)?.cliente_id ?? v('cliente_id'));
+      case 'tarifas_cliente': { const t = buscar(tarifasCliente) || {}; return [cli(t.cliente_id ?? v('cliente_id')), prod(t.producto_id ?? v('producto_id'))].filter(Boolean).join(' · '); }
+      case 'gastos': { const g = buscar(gastos) || {}; return [g.proveedor || v('proveedor'), g.concepto || v('concepto')].filter(Boolean).join(' · ').slice(0, 70); }
+      case 'lotes': return buscar(lotes)?.codigo || v('codigo') || '';
+      case 'asientos_contables': { const x = buscar(asientosDB) || {}; return [x.numero ?? v('numero'), x.referencia || v('referencia'), x.concepto || v('concepto')].filter(y => y !== undefined && y !== null && y !== '').join(' · ').slice(0, 80); }
+      case 'movimientos_banco': { const m = buscar(movimientosBanco) || {}; return String(m.contraparte || m.concepto || v('contraparte') || v('concepto') || '').slice(0, 60); }
+      case 'user_profiles': { const u = buscar(userProfiles) || {}; return u.nombre || u.email || v('nombre') || v('email') || ''; }
+      default: return '';
+    }
+  };
   const resumenHistorial = (log) => {
     if (log.descripcion) return log.descripcion;
     const n = log.datos_nuevos || {}, a = log.datos_anteriores || {};
     const nombre = n.nombre || a.nombre || n.concepto || a.concepto || n.numero || a.numero || '';
     if (log.accion === 'ACTUALIZAR') {
-      const campos = Object.keys(n);
+      const campos = Object.keys(n).filter(c => !['updated_at', 'last_login'].includes(c));
+      // V131: con uno o dos campos se ve el cambio directamente («estado: pendiente → entregado»)
+      const corto = (x) => { const t = valorHistorial(x); return t.length > 30 ? t.slice(0, 30) + '…' : t; };
+      if (campos.length && campos.length <= 2) return campos.map(c => `${c.replace(/_/g, ' ')}: ${corto(a[c])} → ${corto(n[c])}`).join(' · ');
       return `${campos.length} campo${campos.length !== 1 ? 's' : ''}: ${campos.slice(0, 4).map(c => c.replace(/_/g, ' ')).join(', ')}${campos.length > 4 ? '…' : ''}`;
     }
     const total = n.total ?? a.total ?? n.importe ?? a.importe;
@@ -30174,12 +30255,14 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
               {historial.map(log => {
                 const abierto = historialAbierto === log.id;
                 const campos = [...new Set([...Object.keys(log.datos_anteriores || {}), ...Object.keys(log.datos_nuevos || {})])].filter(k => !['created_at', 'updated_at'].includes(k));
+                const nombreReg = nombreRegistroHistorial(log); // V131
+                const idVisible = log.registro_id && log.registro_id.length <= 20 ? log.registro_id : '';
                 return (
                   <div key={log.id} className="text-sm">
                     <button className="w-full text-left px-4 py-2.5 hover:bg-neutral-50 flex flex-wrap items-center gap-x-3 gap-y-1" onClick={() => setHistorialAbierto(abierto ? null : log.id)}>
                       <span className="font-mono text-xs text-neutral-500 w-32 shrink-0">{new Date(log.created_at).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' })}</span>
                       <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${colorAccion[log.accion] || 'bg-neutral-100 text-neutral-700'}`}>{({ CREAR: 'Crear', ACTUALIZAR: 'Cambiar', ELIMINAR: 'Borrar' })[log.accion] || log.accion}</span>
-                      <span className="font-semibold">{ETIQUETA_TABLA[log.tabla] || log.tabla}{log.registro_id ? <span className="font-mono text-neutral-500"> · {log.registro_id.length > 20 ? log.registro_id.slice(0, 8) + '…' : log.registro_id}</span> : ''}</span>
+                      <span className="font-semibold">{ETIQUETA_TABLA[log.tabla] || log.tabla}{idVisible ? <span className="font-mono text-neutral-500"> · {idVisible}</span> : (log.registro_id && !nombreReg ? <span className="font-mono text-neutral-500"> · {log.registro_id.slice(0, 8)}…</span> : '')}{nombreReg ? <span className="font-normal text-neutral-700"> · {nombreReg}</span> : ''}</span>
                       <span className="text-neutral-600 flex-1 min-w-[140px] truncate">{resumenHistorial(log)}</span>
                       <span className="text-xs text-neutral-500">{log.usuario_nombre || log.usuario_email || 'Automático'}</span>
                     </button>
@@ -30904,8 +30987,8 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
               
               <div className="grid grid-cols-2 gap-4 mt-4">
                 <div className="p-3 bg-white rounded-lg">
-                  <p className="text-xs text-neutral-500">Último acceso</p>
-                  <p className="font-semibold">{currentUserProfile?.last_login ? formatDate(currentUserProfile.last_login) : 'Ahora'}</p>
+                  <p className="text-xs text-neutral-500">Acceso anterior</p>{/* V131: el perfil se lee al entrar, antes de apuntar este acceso */}
+                  <p className="font-semibold">{textoUltimoAcceso(currentUserProfile?.last_login)?.texto || '—'}</p>
                 </div>
                 <div className="p-3 bg-white rounded-lg">
                   <p className="text-xs text-neutral-500">Miembro desde</p>
