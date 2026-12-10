@@ -12,6 +12,12 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 - **22 gastos con IVA sin factura adjunta** (240 € de IVA): adjuntarlas o no deducir ese IVA.
 - Marcar en Impuestos los 303 / 111 / 115 ya presentados (1T-3T 2026) con su NRC.
 
+## 0b. 🟠 Supabase: plan y copias de seguridad (aviso «Disk IO Budget» del 9-dic)
+
+- Ejecutar el **SQL V131** (último acceso, historial limpio, `ajustes_sistema.created_at`, tabla `cliente_contactos`).
+- El proyecto está en el **plan gratuito** con el servidor más pequeño (Nano, 0,5 GB) y **sin copias de seguridad** (solo existen desde el plan Pro, 25 $/mes, con 7 días de copias diarias). Si el aviso vuelve a salir o el ERP va lento: pasar la organización a **Pro** y después, a mano, Settings → Compute and Disk → **Nano → Micro** (no se cambia solo; ~2 min sin servicio). El otro proyecto de la organización («Hunt Trip Colorado») está en pausa y no cuesta; reactivado con Pro serían 10 $/mes más.
+- 30 tablas que el ERP lee con `useRealtime` no están en la publicación `supabase_realtime` (pedidos, facturas, clientes, gastos, user_profiles…): sus cambios no llegan en vivo a las otras sesiones hasta recargar. No se añaden mientras el servidor vaya justo.
+
 ## 1. 🟠 Seguridad: lo que queda tras la V104
 
 - ✅ (V104) Las tablas ya solo se leen y modifican con sesión iniciada.
