@@ -12481,9 +12481,11 @@ ${pedidoLinea ? `^FO260,258
     const COLOR_TRAMO = { al_dia: 'bg-emerald-500', '1_15': 'bg-amber-400', '16_30': 'bg-orange-500', mas_30: 'bg-red-600' };
 
     return (
-      <div className="space-y-6">
+      // V136: columna flex (antes space-y-6) para que en el móvil los accesos rápidos suban justo debajo del saludo
+      // (max-md:order-first en la cabecera y max-md:-order-1 en los accesos); en el ordenador, el orden de siempre
+      <div className="flex flex-col gap-6">
         {/* ============ HEADER ============ */}
-        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 max-md:order-first">
           <div>
             <p className="text-sm text-neutral-500 font-medium capitalize">
               {ahora.toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}
@@ -13062,25 +13064,26 @@ ${pedidoLinea ? `^FO260,258
 
         {/* ============ ACCESOS RÁPIDOS ============ */}
         {/* V136: «Subir factura» (PDF o foto, la lee la IA y queda en Gastos → Facturas recibidas) y, en el móvil, «Foto factura»
-            con la cámara. data-rf-no: los accesos rápidos no se pliegan (src/plegables.js), siempre a la vista. */}
-        <Card className="p-5" data-rf-no>
-          <h3 className="text-lg font-bold text-neutral-900 mb-4">⚡ Accesos rápidos</h3>
-          <div className={`grid grid-cols-2 md:grid-cols-4 ${puedeVer('gastos') ? 'lg:grid-cols-7' : 'lg:grid-cols-6'} gap-3`}>
+            con la cámara. data-rf-no: los accesos rápidos no se pliegan (src/plegables.js), siempre a la vista.
+            En el móvil (< 768 px) van arriba, justo debajo del saludo, y en 4 columnas más pequeñas para no tapar las cifras. */}
+        <Card className="p-4 md:p-5 max-md:-order-1" data-rf-no>
+          <h3 className="text-base md:text-lg font-bold text-neutral-900 mb-3 md:mb-4">⚡ Accesos rápidos</h3>
+          <div className={`grid grid-cols-4 ${puedeVer('gastos') ? 'lg:grid-cols-7' : 'lg:grid-cols-6'} gap-2 md:gap-3`}>
             {puedeVer('gastos') && (
               <>
-                <label className={`md:hidden group flex flex-col items-center gap-2 p-4 bg-orange-50 border border-orange-300 rounded-2xl transition-all cursor-pointer active:bg-orange-100 ${subiendoFacturas ? 'opacity-60 pointer-events-none' : ''}`}>
-                  <div className="p-3 rounded-2xl bg-gradient-to-br from-orange-500 to-rose-500 text-white shadow-md">
+                <label className={`md:hidden group flex flex-col items-center gap-1.5 p-2 bg-orange-50 border border-orange-300 rounded-xl transition-all cursor-pointer active:bg-orange-100 ${subiendoFacturas ? 'opacity-60 pointer-events-none' : ''}`}>
+                  <div className="p-2.5 rounded-xl bg-gradient-to-br from-orange-500 to-rose-500 text-white shadow-md">
                     {subiendoFacturas ? <Loader2 size={22} className="animate-spin" /> : <Camera size={22} />}
                   </div>
-                  <span className="text-xs font-semibold text-neutral-700 text-center leading-tight">{subiendoFacturas ? 'Leyendo…' : 'Foto factura'}</span>
+                  <span className="text-[11px] font-semibold text-neutral-700 text-center leading-tight">{subiendoFacturas ? 'Leyendo…' : 'Foto factura'}</span>
                   <input type="file" accept="image/*" capture="environment" className="hidden" disabled={subiendoFacturas}
                     onChange={e => { const fs = Array.from(e.target.files || []); e.target.value = ''; subirFacturasDashboard(fs); }} />
                 </label>
-                <label className={`group flex flex-col items-center gap-2 p-4 bg-neutral-50 hover:bg-white border border-neutral-200 hover:border-orange-300 rounded-2xl transition-all hover:shadow-lg hover:scale-105 cursor-pointer ${subiendoFacturas ? 'opacity-60 pointer-events-none' : ''}`}>
-                  <div className="p-3 rounded-2xl bg-gradient-to-br from-orange-400 to-orange-600 text-white shadow-md group-hover:shadow-lg transition-shadow">
+                <label className={`group flex flex-col items-center gap-1.5 md:gap-2 p-2 md:p-4 bg-neutral-50 hover:bg-white border border-neutral-200 hover:border-orange-300 rounded-xl md:rounded-2xl transition-all hover:shadow-lg hover:scale-105 cursor-pointer ${subiendoFacturas ? 'opacity-60 pointer-events-none' : ''}`}>
+                  <div className="p-2.5 md:p-3 rounded-xl md:rounded-2xl bg-gradient-to-br from-orange-400 to-orange-600 text-white shadow-md group-hover:shadow-lg transition-shadow">
                     {subiendoFacturas ? <Loader2 size={22} className="animate-spin" /> : <Upload size={22} />}
                   </div>
-                  <span className="text-xs font-semibold text-neutral-700 text-center leading-tight">{subiendoFacturas ? 'Leyendo…' : 'Subir factura'}</span>
+                  <span className="text-[11px] md:text-xs font-semibold text-neutral-700 text-center leading-tight">{subiendoFacturas ? 'Leyendo…' : 'Subir factura'}</span>
                   <input type="file" multiple accept="application/pdf,image/jpeg,image/png,image/webp" className="hidden" disabled={subiendoFacturas}
                     onChange={e => { const fs = Array.from(e.target.files || []); e.target.value = ''; subirFacturasDashboard(fs); }} />
                 </label>
@@ -13105,12 +13108,12 @@ ${pedidoLinea ? `^FO260,258
                       setTimeout(() => setShowModal(acc.modal), 100);
                     }
                   }}
-                  className="group flex flex-col items-center gap-2 p-4 bg-neutral-50 hover:bg-white border border-neutral-200 hover:border-orange-300 rounded-2xl transition-all hover:shadow-lg hover:scale-105"
+                  className="group flex flex-col items-center gap-1.5 md:gap-2 p-2 md:p-4 bg-neutral-50 hover:bg-white border border-neutral-200 hover:border-orange-300 rounded-xl md:rounded-2xl transition-all hover:shadow-lg hover:scale-105"
                 >
-                  <div className={`p-3 rounded-2xl bg-gradient-to-br ${acc.color} text-white shadow-md group-hover:shadow-lg transition-shadow`}>
+                  <div className={`p-2.5 md:p-3 rounded-xl md:rounded-2xl bg-gradient-to-br ${acc.color} text-white shadow-md group-hover:shadow-lg transition-shadow`}>
                     <Icon size={22} />
                   </div>
-                  <span className="text-xs font-semibold text-neutral-700 text-center leading-tight">{acc.label}</span>
+                  <span className="text-[11px] md:text-xs font-semibold text-neutral-700 text-center leading-tight">{acc.label}</span>
                 </button>
               );
             })}
