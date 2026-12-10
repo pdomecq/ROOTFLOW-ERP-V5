@@ -1,4 +1,4 @@
-import React, { useState, useEffect, createContext, useContext, useMemo, useRef } from 'react';
+import React, { useState, useEffect, createContext, useContext, useMemo, useRef, useCallback } from 'react';
 import { createClient } from '@supabase/supabase-js';
 import { 
   Package, Users, ShoppingCart, Plus, Search, Edit2, Trash2, Check, X, 
@@ -14,10 +14,7 @@ import {
   Banknote, CalendarClock, PackageCheck, RotateCcw, Calculator, Sparkles, Globe, ExternalLink, Inbox, Camera
 } from 'lucide-react';
 import { Copy, ChevronsUpDown, ChevronsDownUp } from 'lucide-react'; // V133: plegar/desplegar todo
-import { AreaChart, Area, BarChart, Bar, LineChart, Line, ComposedChart, PieChart as RechartsPie, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceLine } from 'recharts';
 import { reconstruirSaldos, resumenMensual, pagosRecurrentes, prevision as previsionTesoreria, saldoEn, diasCobro, clasificarMovimiento, TIPOS_MOVIMIENTO, planContabilizarBanco, lineasAsientoBanco, CONTRAPARTIDAS_BANCO, socioDeMovimiento } from './tesoreria.js'; // V107 · V108
-import * as XLSX from 'xlsx';
-import JSZip from 'jszip';
 import { EMPRESA, LOGO_URL, PORTAL_CLIENTE_URL } from './empresa.js'; // V82
 import { calcularRentabilidad, mesesEntre } from './rentabilidad.js'; // V86
 import { periodoAnterior, puenteBeneficio, puenteResultados, barrasCascada, rioCaja } from './graficosRentabilidad.js'; // V110
@@ -183,20 +180,90 @@ const AuthProvider = ({ children }) => {
   );
 };
 
+// ==================== V134: LIBRERÍAS QUE SE DESCARGAN CUANDO HACEN FALTA ====================
+// xlsx (425 KB) y jszip (98 KB) solo al exportar o importar; los gráficos (recharts y sus d3, ~420 KB) aparte,
+// después de pintar la pantalla. Así el ERP baja y arranca con un tercio menos de código.
+let XLSX = null;
+let JSZip = null;
+let cargandoXLSX = null;
+let cargandoJSZip = null;
+const avisoSinModulo = (que) => alert(`❌ No se ha podido descargar ${que}. Comprueba la conexión y vuelve a intentarlo.`);
+const cargarXLSX = () => {
+  if (!cargandoXLSX) cargandoXLSX = import('xlsx').then(m => { XLSX = m; return m; })
+    .catch(e => { cargandoXLSX = null; avisoSinModulo('el módulo de Excel'); throw e; });
+  return cargandoXLSX;
+};
+const cargarJSZip = () => {
+  if (!cargandoJSZip) cargandoJSZip = import('jszip').then(m => { JSZip = m.default || m; return JSZip; })
+    .catch(e => { cargandoJSZip = null; avisoSinModulo('el módulo de ZIP'); throw e; });
+  return cargandoJSZip;
+};
+// Gráficos: hasta que llega recharts, cada componente es un recuadro gris de su tamaño (y pide la descarga);
+// al llegar se cambian todos a la vez y MainApp se vuelve a pintar (avisosGraficos).
+const EsperaGrafico = ({ width, height }) => {
+  useEffect(() => { cargarGraficos(); }, []);
+  return <div className="rounded-xl bg-neutral-100 animate-pulse" style={{ width: typeof width === 'number' ? width : '100%', height: typeof height === 'number' ? height : (height || 200) }} />;
+};
+let AreaChart = EsperaGrafico, Area = EsperaGrafico, BarChart = EsperaGrafico, Bar = EsperaGrafico, LineChart = EsperaGrafico,
+  Line = EsperaGrafico, ComposedChart = EsperaGrafico, RechartsPie = EsperaGrafico, Pie = EsperaGrafico, Cell = EsperaGrafico,
+  XAxis = EsperaGrafico, YAxis = EsperaGrafico, CartesianGrid = EsperaGrafico, Tooltip = EsperaGrafico, Legend = EsperaGrafico,
+  ResponsiveContainer = EsperaGrafico, ReferenceLine = EsperaGrafico;
+let graficosListos = false;
+let cargandoGraficos = null;
+const avisosGraficos = new Set();
+const cargarGraficos = () => {
+  if (!cargandoGraficos) cargandoGraficos = import('recharts').then(m => {
+    ({ AreaChart, Area, BarChart, Bar, LineChart, Line, ComposedChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceLine } = m);
+    RechartsPie = m.PieChart;
+    graficosListos = true;
+    avisosGraficos.forEach(f => f());
+  }).catch(e => { cargandoGraficos = null; console.warn('No se han podido descargar los gráficos', e); });
+  return cargandoGraficos;
+};
+
 // ==================== REALTIME HOOK ====================
-const useRealtime = (table) => {
+// V134: `columnas` = columnas a leer (por defecto todas; p. ej. las etiquetas sin su ZPL, que pesa 3 MB).
+// Los avisos de tiempo real ya no bajan la tabla entera al instante en cada cambio: se agrupan (una sola recarga
+// 0,6 s después del último aviso, como mucho 3 s después del primero) y, si la pestaña está oculta, se espera a
+// que vuelva a verse. `refetch()` (lo que llama el código tras guardar) sigue siendo inmediato y anula la pendiente.
+// Si dos lecturas se cruzan, solo vale la última que se lanzó. Si lo leído es igual a lo que ya había (el aviso de
+// lo que uno mismo acaba de guardar y ya releyó), no se repinta nada. Tras una ráfaga de avisos (≥ 10, p. ej. al
+// contabilizar el banco) se vuelve a leer 5 s después, por si Supabase se saltó alguno; y al reconectarse el
+// tiempo real (el móvil vuelve de segundo plano, se corta la red) se relee la tabla, porque lo que cambió mientras
+// tanto no llega por aviso.
+const RECARGA_ESPERA_MS = 600;
+const RECARGA_MAX_MS = 3000;
+const RAFAGA_AVISOS = 10;
+const RAFAGA_REPASO_MS = 5000;
+// V134: tablas con una lectura pendiente o en marcha y último momento en que cambió algún dato. Lo que compara
+// varias tablas y escribe solo (la corrección automática de facturas) espera a `datosEnCalma()`: con las 69 tablas
+// en tiempo real, un cambio de otro usuario llega a cada tabla por separado (hasta 3 s de diferencia).
+const recargasPendientes = new Set();
+let ultimoCambioDatos = 0;
+const datosEnCalma = (ms) => recargasPendientes.size === 0 && Date.now() - ultimoCambioDatos >= ms;
+// V134: etiquetas sin `zpl_contenido` (≈ 17 KB por etiqueta, 2,9 MB de las 4 MB que bajaba el ERP al abrirse);
+// la ZPL se pide al copiar o descargar una etiqueta (`zplDeEtiqueta`) y se precarga al abrir Producción → Empaquetado
+const COLUMNAS_ETIQUETAS = 'id,created_at,updated_at,tipo,descripcion,unidades,impresa,fecha_impresa,producto_id,lote_id,pedido_id,cliente_id,muestra_id,socio_id';
+const useRealtime = (table, { columnas = '*' } = {}) => {
   const [data, setData] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const recargaRef = useRef({ t: null, repaso: null, primero: 0, avisos: 0, rafaga: false, oculta: false, turno: 0, firma: null, unido: false });
 
   const fetchData = async () => {
+    const r = recargaRef.current;
+    if (r.t) { clearTimeout(r.t); r.t = null; }
+    if (r.avisos >= RAFAGA_AVISOS) r.rafaga = true; // la consume la última lectura que termine
+    r.primero = 0; r.avisos = 0; r.oculta = false;
+    recargasPendientes.add(r);
+    const turno = ++r.turno;
     try {
       // V104: Supabase devuelve como mucho 1.000 filas por consulta; se lee por páginas hasta tenerlas todas.
       // Orden: created_at (más nuevo primero) y, para que las páginas no repitan ni salten filas, id.
-      const leerTodo = async (ordenes) => {
+      const leerTodo = async (ordenes, cols = columnas) => {
         const PAG = 1000, filas = [];
         for (let desde = 0; desde < 200000; desde += PAG) {
-          let q = supabase.from(table).select('*');
+          let q = supabase.from(table).select(cols);
           for (const [col, asc] of ordenes) q = q.order(col, { ascending: asc });
           const { data: pag, error: err } = await q.range(desde, desde + PAG - 1);
           if (err) return { data: null, error: err };
@@ -213,35 +280,69 @@ const useRealtime = (table) => {
         console.warn(`${table} no tiene created_at: se carga sin ordenar (ejecuta el SQL V81)`);
         ({ data: d, error: e } = await leerTodo([]));
       }
+      // V134: si falta alguna de las columnas pedidas (se quitó o renombró), mejor leerlas todas que dejar la lista vacía
+      if (falta(e) && columnas !== '*') {
+        console.warn(`${table}: falta alguna columna de [${columnas}], se leen todas`);
+        ({ data: d, error: e } = await leerTodo([['created_at', false], ['id', false]], '*'));
+      }
+      if (turno !== recargaRef.current.turno) return; // V134: ya hay una lectura más nueva en marcha
       if (e) {
+        // V134: si falla una recarga (red del móvil), se quedan los datos que ya había en vez de vaciar la tabla
         console.warn(`Error cargando ${table}:`, e.message);
         setError(e);
-        setData([]);
       } else {
-        setData(d || []);
+        setError(null);
+        const firma = JSON.stringify(d || []); // V134: sin cambios, no se repinta (ver arriba)
+        if (firma !== r.firma) { r.firma = firma; ultimoCambioDatos = Date.now(); setData(d || []); }
       }
     } catch (err) {
+      if (turno !== recargaRef.current.turno) return;
       console.warn(`Error en ${table}:`, err);
-      setData([]);
     }
+    if (r.rafaga || r.repaso) { // tras una ráfaga, el repaso va 5 s después de la última lectura
+      r.rafaga = false;
+      if (r.repaso) clearTimeout(r.repaso);
+      r.repaso = setTimeout(() => { r.repaso = null; fetchData(); }, RAFAGA_REPASO_MS);
+    } else if (!r.t && !r.oculta) recargasPendientes.delete(r);
     setLoading(false);
   };
+  // V134: quien cambie los datos a mano (p. ej. al reordenar) obliga a que la próxima lectura se pinte siempre
+  const setDataExterno = useCallback((v) => { recargaRef.current.firma = null; setData(v); }, []);
 
   useEffect(() => {
     fetchData();
+    const r = recargaRef.current;
+    // V134: recarga agrupada tras los avisos de tiempo real (ver arriba)
+    const programar = () => {
+      recargasPendientes.add(r);
+      ultimoCambioDatos = Date.now();
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') { r.oculta = true; return; }
+      const ahora = Date.now();
+      if (!r.primero) r.primero = ahora;
+      r.avisos++;
+      if (r.t) clearTimeout(r.t);
+      r.t = setTimeout(() => { r.t = null; fetchData(); }, Math.max(0, Math.min(RECARGA_ESPERA_MS, r.primero + RECARGA_MAX_MS - ahora)));
+    };
+    const alVolver = () => { if (document.visibilityState === 'visible' && r.oculta) { r.oculta = false; programar(); } };
+    document.addEventListener('visibilitychange', alVolver);
 
     const subscription = supabase
       .channel(`${table}_realtime_${Date.now()}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table }, () => {
-        // Refetch en lugar de actualizar parcialmente (más confiable)
-        fetchData();
-      })
-      .subscribe();
+      .on('postgres_changes', { event: '*', schema: 'public', table }, programar)
+      // V134: la primera unión no relee (acaba de leerse); cada reconexión sí, por lo que cambió sin avisar
+      .subscribe((estado) => { if (estado !== 'SUBSCRIBED') return; if (r.unido) programar(); r.unido = true; });
 
-    return () => subscription.unsubscribe();
-  }, [table]);
+    return () => {
+      document.removeEventListener('visibilitychange', alVolver);
+      if (r.t) { clearTimeout(r.t); r.t = null; }
+      if (r.repaso) { clearTimeout(r.repaso); r.repaso = null; }
+      r.unido = false;
+      recargasPendientes.delete(r);
+      subscription.unsubscribe();
+    };
+  }, [table, columnas]);
 
-  return { data, loading, setData, error, refetch: fetchData };
+  return { data, loading, setData: setDataExterno, error, refetch: fetchData };
 };
 
 // ==================== HELPERS ====================
@@ -279,7 +380,8 @@ const MADRID_CP_COORDS = {
 const getCoordsByCP = (cp) => MADRID_CP_COORDS[cp] || { lat: 40.4168, lng: -3.7038, name: 'Madrid Centro' };
 
 // ==================== EXPORT TO EXCEL ====================
-const exportToExcel = (data, filename, columns) => {
+const exportToExcel = async (data, filename, columns) => {
+  await cargarXLSX(); // V134: xlsx se descarga la primera vez que se exporta
   const exportData = data.map(item => {
     const row = {};
     columns.forEach(col => { row[col.header] = col.accessor(item); });
@@ -633,6 +735,7 @@ const Modal = ({ title, children, onClose, size = "max-w-2xl" }) => (
 
 // V111: consejos de uso del ERP en la pantalla de carga (uno al azar, cambia cada 6 s si tarda)
 const CONSEJOS_ERP = [
+  ['⚡', 'Lo que guardan los demás te aparece solo en unos segundos, sin recargar. Si tenías el ERP en segundo plano, se pone al día al volver a él.'], // V134
   ['🔽', 'Los recuadros con título se pliegan y despliegan pulsando su título (la flechita). El ERP recuerda cómo los dejas; arriba tienes «Desplegar todo».'], // V133
   ['🔄', 'En el móvil tienes arriba el botón de recargar el ERP; se pone naranja cuando hay una versión nueva.'], // V133
   ['🟢', 'Arriba a la derecha ves quién está en el ERP: bolita verde = lo está usando, ámbar = lo tiene abierto sin usar, gris = no está (al pasar el ratón, su último acceso).'], // V132
@@ -936,6 +1039,16 @@ const MainApp = () => {
   // V133: los recuadros con título se pliegan/despliegan con la flechita (src/plegables.js); botón «Plegar/Desplegar todo» arriba
   const [plegablesInfo, setPlegablesInfo] = useState({ total: 0, plegados: 0 });
   useEffect(() => activarPlegables(document.getElementById('root'), { alCambiar: setPlegablesInfo }), []);
+  // V134: cuando llegan los gráficos (recharts va aparte) se vuelve a pintar; se piden a los 1,5 s de abrir el ERP
+  // (mientras se ve la pantalla de carga) o antes si se pinta alguno
+  const [, setGraficosVersion] = useState(0);
+  useEffect(() => {
+    if (graficosListos) return;
+    const avisar = () => setGraficosVersion(v => v + 1);
+    avisosGraficos.add(avisar);
+    const t = setTimeout(cargarGraficos, 1500);
+    return () => { avisosGraficos.delete(avisar); clearTimeout(t); };
+  }, []);
   // V133: aviso de versión nueva del ERP (Vercel ha publicado otro build): el botón de recargar se pone naranja
   const [versionNueva, setVersionNueva] = useState(false);
   const [recargando, setRecargando] = useState(false);
@@ -1915,7 +2028,7 @@ const MainApp = () => {
   // V48 - Mapeo categorías de gasto → tipo de coste
   const { data: mapeoCategoriasData, refetch: refetchMapeoCategorias } = useRealtime('mapeo_categorias_coste');
   // V51 - Etiquetas persistentes + facturas semanales
-  const { data: etiquetasGeneradasData, refetch: refetchEtiquetasGeneradas } = useRealtime('etiquetas_generadas');
+  const { data: etiquetasGeneradasData, refetch: refetchEtiquetasGeneradas } = useRealtime('etiquetas_generadas', { columnas: COLUMNAS_ETIQUETAS }); // V134: sin la ZPL
   const { data: facturasSemanalesData, refetch: refetchFacturasSemanales } = useRealtime('facturas_semanales');
   // V52 - Mandatos SEPA firmados
   const { data: mandatosSepaData, refetch: refetchMandatosSepa } = useRealtime('mandatos_sepa');
@@ -2059,6 +2172,20 @@ const MainApp = () => {
   const mapeoCategorias = mapeoCategoriasData || [];
   // V51 - Etiquetas persistentes + facturas semanales
   const etiquetasGeneradas = etiquetasGeneradasData || [];
+  // V134: ZPL de las etiquetas bajo demanda (id → texto ZPL); no cambia una vez generada
+  const zplEtiquetasRef = useRef({});
+  const cargarZplEtiquetas = async (ids) => {
+    const faltan = [...new Set(ids)].filter(id => id != null && !(id in zplEtiquetasRef.current));
+    if (!faltan.length) return true;
+    const { data, error } = await supabase.from('etiquetas_generadas').select('id, zpl_contenido').in('id', faltan);
+    if (error) { console.warn('ZPL de etiquetas:', error.message); return false; }
+    for (const r of data || []) zplEtiquetasRef.current[r.id] = r.zpl_contenido || '';
+    return true;
+  };
+  const zplDeEtiqueta = async (etiq) => {
+    if (!(etiq.id in zplEtiquetasRef.current)) await cargarZplEtiquetas([etiq.id]);
+    return zplEtiquetasRef.current[etiq.id] || '';
+  };
   const facturasSemanales = facturasSemanalesData || [];
   // V52 - Mandatos SEPA
   const mandatosSepa = mandatosSepaData || [];
@@ -3085,7 +3212,8 @@ const MainApp = () => {
   };
 
   // Exportar Libro Diario a Excel
-  const exportarLibroDiario = () => {
+  const exportarLibroDiario = async () => {
+    await cargarXLSX(); // V134
     const data = [];
     
     // Cabecera
@@ -3123,7 +3251,8 @@ const MainApp = () => {
   };
 
   // Exportar Libro Mayor a Excel
-  const exportarLibroMayor = () => {
+  const exportarLibroMayor = async () => {
+    await cargarXLSX(); // V134
     const wb = XLSX.utils.book_new();
     const saldos = calcularSaldosCuentas();
     
@@ -3170,7 +3299,8 @@ const MainApp = () => {
   };
 
   // Exportar Balance de Sumas y Saldos
-  const exportarSumasYSaldos = () => {
+  const exportarSumasYSaldos = async () => {
+    await cargarXLSX(); // V134
     const saldos = calcularSaldosCuentas();
     const data = [];
     
@@ -3206,7 +3336,8 @@ const MainApp = () => {
   };
 
   // Exportar Balance de Situación
-  const exportarBalanceSituacion = () => {
+  const exportarBalanceSituacion = async () => {
+    await cargarXLSX(); // V134
     const saldos = calcularSaldosCuentas();
     const data = [];
     
@@ -3341,7 +3472,8 @@ const MainApp = () => {
   };
 
   // Exportar Cuenta de Pérdidas y Ganancias (PyG)
-  const exportarPyG = () => {
+  const exportarPyG = async () => {
+    await cargarXLSX(); // V134
     try {
       const saldos = calcularSaldosCuentas();
       
@@ -5585,6 +5717,7 @@ const MainApp = () => {
         let bin = ''; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
         body = { accion: 'admin_importar', nombre: file.name, base64: btoa(bin) };
       } else {
+        await cargarXLSX(); // V134
         const wb = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true });
         body = { accion: 'admin_importar', nombre: file.name, texto: wb.SheetNames.map(n => XLSX.utils.sheet_to_csv(wb.Sheets[n], { FS: ';', dateNF: 'yyyy-mm-dd' })).join('\n\n') };
       }
@@ -6434,6 +6567,7 @@ const MainApp = () => {
     reader.onload = async (e) => {
       try {
         const data = new Uint8Array(e.target.result);
+        await cargarXLSX(); // V134
         const workbook = XLSX.read(data, { type: 'array' });
         const sheet = workbook.Sheets[workbook.SheetNames[0]];
         const json = XLSX.utils.sheet_to_json(sheet);
@@ -6752,6 +6886,7 @@ const MainApp = () => {
         }).select().single();
         if (etiqErr) throw etiqErr;
         etiquetaGuardadaId = etiqGuard?.id;
+        if (etiquetaGuardadaId != null) zplEtiquetasRef.current[etiquetaGuardadaId] = zplCompleto; // V134
         refetchEtiquetasGeneradas();
       } catch (e) {
         console.error('Error guardando etiquetas en BD:', e);
@@ -16982,6 +17117,7 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
                 if (!window.confirm(`¿Descargar ZIP con ${items.length} ${tipo}?\n\nSe descargarán todos los archivos en un único ZIP con nombres tipo:\n${tipo === 'facturas' ? 'F' : 'JUST'}-DDMMAAAA-Concepto.pdf`)) return;
                 
                 try {
+                  await cargarJSZip(); // V134
                   const zip = new JSZip();
                   const folder = zip.folder(tipo);
                   let exitosos = 0;
@@ -17233,7 +17369,8 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
               
               // V75: Export dedicado SOLO de gastos pagados como deuda a socio,
               // con lo que aportó cada socio en CADA gasto (sin mezclar aportaciones FFPP).
-              const exportarGastosDeudaSocios = () => {
+              const exportarGastosDeudaSocios = async () => {
+                await cargarXLSX(); // V134
                 const clavesSocio = Object.keys(socioConfig);
                 
                 // Gastos que implican deuda a socio: pagados por un socio o con reparto entre socios
@@ -17411,8 +17548,9 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
                         <Button size="sm" className="bg-amber-600 hover:bg-amber-700" onClick={exportarGastosDeudaSocios}>
                           <Download size={14} /> Exportar gastos por socio
                         </Button>
-                        <Button size="sm" variant="secondary" onClick={() => {
+                        <Button size="sm" variant="secondary" onClick={async () => {
                         // V66+V70: Export Excel de deuda a socios para auditoría
+                        await cargarXLSX(); // V134
                         const wb = XLSX.utils.book_new();
                         
                         // Hoja 1: Resumen por socio
@@ -17764,6 +17902,13 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
 
   // Estado para pestaña de producción
   const [produccionTab, setProduccionTab] = useState('lotes');
+  // V134: al abrir Producción → Empaquetado se precarga la ZPL de las etiquetas que se listan (pendientes y 5 últimas
+  // impresas), para que «copiar» vaya al instante (el portapapeles del iPhone no espera a una descarga)
+  const idsEtiquetasVisibles = activeSection === 'produccion' && produccionTab === 'empaquetado'
+    ? [...etiquetasGeneradas.filter(e => !e.impresa).map(e => e.id),
+       ...etiquetasGeneradas.filter(e => e.impresa).sort((a, b) => new Date(b.fecha_impresa || b.updated_at) - new Date(a.fecha_impresa || a.updated_at)).slice(0, 5).map(e => e.id)].join(',')
+    : '';
+  useEffect(() => { if (idsEtiquetasVisibles) cargarZplEtiquetas(idsEtiquetasVisibles.split(',').map(Number)); }, [idsEtiquetasVisibles]);
   // V46: modo visual del mapa de racks
   const [mapaModo, setMapaModo] = useState('variedad'); // 'variedad' | 'dias' | 'fase'
   // V49: data para modal de etiquetas tras empaquetar
@@ -19515,8 +19660,11 @@ ${logoRootflow}^FS
               if (pendientes.length === 0 && impresasRecientes.length === 0) return null;
               
               const reimprimirEtiqueta = async (etiq) => {
+                // V134: la ZPL ya no viene con la lista; normalmente está precargada (si no, se pide ahora)
+                const zpl = zplEtiquetasRef.current[etiq.id] ?? await zplDeEtiqueta(etiq);
+                if (!zpl) { alert('❌ No he podido leer el contenido de la etiqueta. Comprueba la conexión y vuelve a intentarlo.'); return; }
                 try {
-                  await navigator.clipboard.writeText(etiq.zpl_contenido);
+                  await navigator.clipboard.writeText(zpl);
                   if (!etiq.impresa) {
                     await supabase.from('etiquetas_generadas').update({ 
                       impresa: true, 
@@ -19528,7 +19676,7 @@ ${logoRootflow}^FS
                 } catch (e) {
                   // Fallback
                   const ta = document.createElement('textarea');
-                  ta.value = etiq.zpl_contenido;
+                  ta.value = zpl;
                   document.body.appendChild(ta);
                   ta.select();
                   document.execCommand('copy');
@@ -19537,8 +19685,10 @@ ${logoRootflow}^FS
                 }
               };
               
-              const descargarEtiqueta = (etiq) => {
-                const blob = new Blob([etiq.zpl_contenido], { type: 'text/plain' });
+              const descargarEtiqueta = async (etiq) => {
+                const zpl = zplEtiquetasRef.current[etiq.id] ?? await zplDeEtiqueta(etiq); // V134
+                if (!zpl) { alert('❌ No he podido leer el contenido de la etiqueta. Comprueba la conexión y vuelve a intentarlo.'); return; }
+                const blob = new Blob([zpl], { type: 'text/plain' });
                 const a = document.createElement('a');
                 a.href = URL.createObjectURL(blob);
                 a.download = `etiq-${etiq.id}-${(etiq.descripcion || 'etiqueta').replace(/[^a-zA-Z0-9]/g,'_').substring(0,40)}.zpl`;
@@ -25615,12 +25765,22 @@ SELECT cron.schedule(
     // vacíos, se recalculaba con las líneas del pedido (sin portes) y la factura iba y venía entre pedido y albarán.
     const cargando = cargandoFacturas || cargandoAlbaranes || cargandoAlbaranPedidos || cargandoPedidoItems || l1 || l3;
     if (cargando || !clave || autoControlEnCurso.current || autoControlFacturasRef.current === clave || !albaranesData || !albaranPedidosData || !pedidoItemsData) return;
-    autoControlFacturasRef.current = clave;
-    autoControlEnCurso.current = true;
-    (async () => {
-      try { for (const d of arreglables) { autoControlHechas.current.add(d.factura.id); await corregirFacturaConAlbaran(d, true); } }
-      finally { autoControlEnCurso.current = false; }
-    })();
+    // V134: con facturas, pedidos y albaranes en tiempo real, lo que guarda otro usuario llega a cada tabla por
+    // separado: se espera a que no quede ninguna lectura pendiente y lleve 4 s sin cambiar nada, para no «corregir»
+    // una factura recién puesta al día contra un albarán que aún no ha llegado (o al revés).
+    let t = null;
+    const intentar = () => {
+      if (!datosEnCalma(4000)) { t = setTimeout(intentar, 1500); return; }
+      if (autoControlEnCurso.current || autoControlFacturasRef.current === clave) return;
+      autoControlFacturasRef.current = clave;
+      autoControlEnCurso.current = true;
+      (async () => {
+        try { for (const d of arreglables) { autoControlHechas.current.add(d.factura.id); await corregirFacturaConAlbaran(d, true); } }
+        finally { autoControlEnCurso.current = false; }
+      })();
+    };
+    t = setTimeout(intentar, 4000);
+    return () => clearTimeout(t);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [controlFacturas, cargandoFacturas, cargandoAlbaranes, cargandoAlbaranPedidos, cargandoPedidoItems, l1, l3]);
 
@@ -25823,6 +25983,7 @@ SELECT cron.schedule(
       return;
     }
     
+    await cargarJSZip(); // V134
     const zip = new JSZip();
     const cliente = clientes.find(c => c.id === factura.cliente_id);
     const nombreCli = (cliente?.nombre || 'cliente').replace(/[^a-zA-Z0-9]/g, '_');
@@ -26735,7 +26896,8 @@ ${factura.concepto ? `<div class="concepto"><strong>Concepto:</strong> ${factura
   };
 
   // V59: Exportar mes completo para asesoría (Excel multi-hoja)
-  const exportarMesParaAsesoria = (mesYYYYMM) => {
+  const exportarMesParaAsesoria = async (mesYYYYMM) => {
+    await cargarXLSX(); // V134
     // mesYYYYMM = "2026-05" o "todo"
     let inicio, fin, etiquetaMes;
     if (mesYYYYMM === 'mes_actual') {
@@ -27825,7 +27987,8 @@ ${albaran.notas ? `<div class="notas"><div class="label">Observaciones</div>${al
   };
   
   // Export Excel del pipeline
-  const exportarPipelineDev = () => {
+  const exportarPipelineDev = async () => {
+    await cargarXLSX(); // V134
     const wb = XLSX.utils.book_new();
     
     const rows = contactosDev.filter(c => c.activo !== false).map(c => {
@@ -31178,7 +31341,8 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
     return true;
   };
   const existeAsiento = (ref) => asientosDB.some(a => a.referencia === ref);
-  const exportarExcel = (hojas, nombre) => {
+  const exportarExcel = async (hojas, nombre) => {
+    await cargarXLSX(); // V134
     const wb = XLSX.utils.book_new();
     for (const [titulo, filas] of hojas) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(filas.length ? filas : [{ '': 'Sin datos' }]), titulo.slice(0, 31));
     XLSX.writeFile(wb, nombre);
@@ -31934,6 +32098,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
     // Función para exportar ZIP completo con archivos de facturas
     const exportarZipCompleto = async (facturasFiltradas, gastosFiltrados, periodoLabel) => {
       try {
+        await Promise.all([cargarJSZip(), cargarXLSX()]); // V134: generarExcelBuffer usa xlsx ya cargado
         const zip = new JSZip();
         
         // Crear carpetas
@@ -35264,8 +35429,8 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
       {showModal === 'exportarAsesoria' && (
         <Modal title="📊 Exportar para asesoría" onClose={() => setShowModal(null)} size="max-w-md">
           <ExportarAsesoriaForm 
-            onExportar={(mes) => {
-              const res = exportarMesParaAsesoria(mes);
+            onExportar={async (mes) => {
+              const res = await exportarMesParaAsesoria(mes); // V134: ahora es asíncrona (carga xlsx)
               if (res) {
                 setShowModal(null);
                 alert(`✅ Excel generado: ${res.fileName}\n\n📋 Contenido:\n• ${res.facturas} factura(s)\n• ${res.tpv} recibo(s) TPV\n• ${res.albaranes} albarán(es)\n• ${res.gastos} gasto(s)\n\nRevisa la pestaña "Resumen" del Excel para los totales mensuales.`);
