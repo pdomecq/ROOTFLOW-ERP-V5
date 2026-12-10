@@ -4,7 +4,7 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 
 ## 0. 🔴 Contabilidad e impuestos (V125)
 
-- **IVA mensual desde enero (REDEME)** — pasos en `docs/SII.md`: Nico presenta el **036**, Peri pone el certificado en Vercel y el SQL V127, y se prueba el SII en el entorno de pruebas en diciembre. El administrador tiene que presentar el **modelo 036** pidiendo el alta en el Registro de Devolución Mensual **antes del 30 de noviembre** para que valga desde el 1-ene-2027. Obliga a llevar el **SII** (libros de IVA enviados a la AEAT en 4 días): decidir con la gestoría quién lo envía. Con el alta, poner en Contabilidad → Impuestos «IVA mensual desde 2027-01».
+- **IVA mensual desde enero (REDEME)** — pasos en `docs/SII.md`: Nico presenta el **036**, Peri pone el certificado en Vercel (✅ SQL V127 ejecutado el 10-dic), y se prueba el SII en el entorno de pruebas en diciembre. El administrador tiene que presentar el **modelo 036** pidiendo el alta en el Registro de Devolución Mensual **antes del 30 de noviembre** para que valga desde el 1-ene-2027. Obliga a llevar el **SII** (libros de IVA enviados a la AEAT en 4 días): decidir con la gestoría quién lo envía. Con el alta, poner en Contabilidad → Impuestos «IVA mensual desde 2027-01».
 - **Capital social**: no hay cuenta 100 en la contabilidad. Apuntar el asiento de constitución (importe de la escritura).
 - **Patrimonio neto negativo** (~−7.000 € a nov-2026): decidir con la gestoría si las aportaciones de los socios (551, ~14.400 €) pasan a la 118 (aportaciones a fondos propios) para no estar en causa de disolución.
 - **NIF**: ✅ (V126) proveedores rellenados desde sus facturas salvo AliExpress. Faltan los clientes **Tequendama** y **Albahaca Ecotienda** (tienen factura): pedírselo y rellenarlo en Clientes. La factura de MBlanco (honorarios) lleva mal nuestro CIF y la de IKEA (marzo) está a nombre de Nico, no de la sociedad: pedir que las rehagan para poder deducir el IVA.
@@ -16,7 +16,7 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 
 - ✅ (10-dic) SQL V131 ejecutado (último acceso, historial limpio, `ajustes_sistema.created_at`, tabla `cliente_contactos`).
 - El proyecto está en el **plan gratuito** con el servidor más pequeño (Nano, 0,5 GB) y **sin copias de seguridad** (solo existen desde el plan Pro, 25 $/mes, con 7 días de copias diarias). Si el aviso vuelve a salir o el ERP va lento: pasar la organización a **Pro** y después, a mano, Settings → Compute and Disk → **Nano → Micro** (no se cambia solo; ~2 min sin servicio). El otro proyecto de la organización («Hunt Trip Colorado») está en pausa y no cuesta; reactivado con Pro serían 10 $/mes más.
-- 30 tablas que el ERP lee con `useRealtime` no estaban en la publicación `supabase_realtime`: el SQL V134 las añade (ver 7). La V134 quita además la carga que más pesaba (la ZPL de las etiquetas, 2,9 MB cada vez que se abría el ERP) y agrupa las relecturas del tiempo real.
+- 30 tablas que el ERP lee con `useRealtime` no estaban en la publicación `supabase_realtime`: el SQL V134 las añadió el 10-dic (ver 7). La V134 quita además la carga que más pesaba (la ZPL de las etiquetas, 2,9 MB cada vez que se abría el ERP) y agrupa las relecturas del tiempo real.
 
 ## 1. 🟠 Seguridad: lo que queda tras la V104
 
@@ -106,7 +106,7 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 ## 7. 🟡 Rendimiento y limpieza (propuesto el 10-dic con la V133)
 
 - ✅ (V134) **Carga inicial**: el código de arranque baja de 2,7 MB a 1,74 MB (Excel, ZIP y gráficos se descargan al usarlos) y las etiquetas ya no traen su ZPL (2,9 MB menos de datos al entrar). Queda por hacer, si hiciera falta: que cada sección lea sus tablas al abrirla (hoy se leen las 69 al entrar, ~1,2 MB).
-- **30 tablas sin tiempo real**: el SQL `ROOTFLOW-SQL-V134-REALTIME.sql` las añade a `supabase_realtime`. ⚠️ Ejecutarlo **con la V134 ya en producción** (la V133 relee la tabla entera en cada aviso). Después, comprobar en el uso diario que lo que guarda uno le aparece a los demás en unos segundos.
+- ✅ (10-dic) **30 tablas sin tiempo real**: SQL `ROOTFLOW-SQL-V134-REALTIME.sql` ejecutado con la V134 ya en producción; las 69 tablas del ERP están en `supabase_realtime`. Queda comprobar en el uso diario que lo que guarda uno le aparece a los demás en unos segundos.
 - **Pantalla de carga**: tiene un mínimo de 5 s a propósito (V112, para leer el consejo; botón «Entrar ya»). Si se quiere entrar antes, bajarlo a 2 s o quitarlo.
 - **Bloques plegables (V133)**: ver en el uso diario si algún recuadro debería empezar abierto y marcarlo con `data-rf-abierto`.
 

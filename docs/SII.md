@@ -36,7 +36,7 @@ Sirve el **certificado de representante de persona jurídica** de la FNMT (el de
 
 ## 3. Probar y empezar
 
-1. Ejecutar el SQL `supabase/sql/ROOTFLOW-SQL-V127-SII.sql` (tabla `sii_envios`).
+1. ✅ SQL `supabase/sql/ROOTFLOW-SQL-V127-SII.sql` ejecutado el 10-dic (tabla `sii_envios`).
 2. ERP → Contabilidad → Impuestos → «📡 SII» → **Comprobar certificado** → debe salir «✓ Certificado listo».
 3. Con «Entorno de pruebas», elegir un mes con facturas y pulsar **Enviar**: la AEAT contesta sin que cuente como presentado. Revisar los rechazos (la columna Estado dice el código y el motivo).
 4. Cuando todo salga aceptado, poner `SII_PRODUCCION=si` en Vercel y, desde enero, enviar en «Envío real» cada pocos días (el plazo de cada factura sale en la tabla).
