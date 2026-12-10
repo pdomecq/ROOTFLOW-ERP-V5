@@ -1085,9 +1085,10 @@ const MainApp = () => {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSection, ajustesTab, historialFiltros]);
   const [tesoHorizonte, setTesoHorizonte] = useState(60); // V107: días de previsión en Tesorería
-  // V112: la pantalla de carga se queda al menos 5 s para que dé tiempo a leer el consejo («Entrar ya» la salta)
+  // V112: la pantalla de carga se queda un mínimo para que dé tiempo a leer el consejo («Entrar ya» la salta)
+  // V135: el mínimo baja de 5 s a 2 s
   const [cargaMinima, setCargaMinima] = useState(true);
-  useEffect(() => { const t = setTimeout(() => setCargaMinima(false), 5000); return () => clearTimeout(t); }, []);
+  useEffect(() => { const t = setTimeout(() => setCargaMinima(false), 2000); return () => clearTimeout(t); }, []);
   const [contaCuentas, setContaCuentas] = useState({}); // V108: contrapartida elegida por movimiento del banco
   const [contaVerTodo, setContaVerTodo] = useState(false); // V108
   const [contaTrabajando, setContaTrabajando] = useState(false); // V108
