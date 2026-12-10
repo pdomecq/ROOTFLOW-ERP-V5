@@ -13,7 +13,7 @@ import {
   Archive, FolderDown, Tag, FileCheck, DollarSign, Percent, ClipboardList, Gift,
   Banknote, CalendarClock, PackageCheck, RotateCcw, Calculator, Sparkles, Globe, ExternalLink, Inbox, Camera
 } from 'lucide-react';
-import { Copy } from 'lucide-react';
+import { Copy, ChevronsUpDown, ChevronsDownUp } from 'lucide-react'; // V133: plegar/desplegar todo
 import { AreaChart, Area, BarChart, Bar, LineChart, Line, ComposedChart, PieChart as RechartsPie, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceLine } from 'recharts';
 import { reconstruirSaldos, resumenMensual, pagosRecurrentes, prevision as previsionTesoreria, saldoEn, diasCobro, clasificarMovimiento, TIPOS_MOVIMIENTO, planContabilizarBanco, lineasAsientoBanco, CONTRAPARTIDAS_BANCO, socioDeMovimiento } from './tesoreria.js'; // V107 · V108
 import * as XLSX from 'xlsx';
@@ -30,6 +30,7 @@ import { calcularAprovisionamientos, TIPOS_MATERIAL } from './aprovisionamientos
 import { importeEsperado, cuadra as facturaCuadra, revisarFacturas } from './controlFacturas.js'; // V97
 import { fechaVencimientoFactura, plazoCliente, PLAZO_PAGO_DEFECTO } from './plazosPago.js'; // V99
 import { activarMejorasUI } from './tablasInteractivas.js'; // V99: tablas ordenables/filtrables y notas en ⓘ
+import { activarPlegables, plegarTodos } from './plegables.js'; // V133: bloques plegables con flechita en todas las secciones
 import { FRECUENCIAS_RECURRENTE, DIAS_SEMANA, primeraEntrega, proximaEntregaDesde, proximasEntregas, entregasAGenerar, diaDeSemana, sumarDias } from './recurrentes.js'; // V90
 
 // ==================== SUPABASE CONFIG ====================
@@ -546,8 +547,9 @@ const BotonFoto = ({ onChange, disabled = false, texto = 'Hacer foto', className
   </label>
 );
 
-const Card = ({ children, className = "", onClick }) => (
-  <div onClick={onClick} className={`bg-white rounded-2xl border border-neutral-200 shadow-sm ${className}`}>
+// V133: pasa los atributos data-* (p. ej. data-rf-abierto / data-rf-no de los bloques plegables, src/plegables.js)
+const Card = ({ children, className = "", onClick, ...resto }) => (
+  <div onClick={onClick} className={`bg-white rounded-2xl border border-neutral-200 shadow-sm ${className}`} {...Object.fromEntries(Object.entries(resto).filter(([k]) => k.startsWith('data-')))}>
     {children}
   </div>
 );
@@ -631,6 +633,8 @@ const Modal = ({ title, children, onClose, size = "max-w-2xl" }) => (
 
 // V111: consejos de uso del ERP en la pantalla de carga (uno al azar, cambia cada 6 s si tarda)
 const CONSEJOS_ERP = [
+  ['🔽', 'Los recuadros con título se pliegan y despliegan pulsando su título (la flechita). El ERP recuerda cómo los dejas; arriba tienes «Desplegar todo».'], // V133
+  ['🔄', 'En el móvil tienes arriba el botón de recargar el ERP; se pone naranja cuando hay una versión nueva.'], // V133
   ['🟢', 'Arriba a la derecha ves quién está en el ERP: bolita verde = lo está usando, ámbar = lo tiene abierto sin usar, gris = no está (al pasar el ratón, su último acceso).'], // V132
   ['⭐', 'El email de cada factura pide una reseña en Google como mucho una vez cada 90 días por cliente. Si a alguno no quieres pedírsela, marca «No pedir reseña» en su ficha.'], // V128
   ['📡', 'Con el IVA mensual, cada factura va a Hacienda por el SII en 4 días hábiles: Contabilidad → Impuestos → «📡 SII» te dice qué falta y lo envía.'], // V127
@@ -898,7 +902,8 @@ const LoginPage = () => {
 const MainApp = () => {
   const { user, userProfile, signOut } = useAuth();
   const [activeSection, setActiveSection] = useState('dashboard');
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  // V133: en el móvil el menú lateral empieza cerrado (se abre con ☰); en el ordenador, abierto
+  const [sidebarOpen, setSidebarOpen] = useState(() => typeof window === 'undefined' || window.innerWidth >= 768);
   const [searchTerm, setSearchTerm] = useState('');
   const [showModal, setShowModal] = useState(null);
   const [editingItem, setEditingItem] = useState(null);
@@ -928,6 +933,30 @@ const MainApp = () => {
   const [rentVerTabla, setRentVerTabla] = useState({}); // V110: ver los gráficos como tabla
   // V99: todas las tablas se pueden ordenar, filtrar y elegir columnas; las notas explicativas van en un icono ⓘ
   useEffect(() => activarMejorasUI(document.getElementById('root')), []);
+  // V133: los recuadros con título se pliegan/despliegan con la flechita (src/plegables.js); botón «Plegar/Desplegar todo» arriba
+  const [plegablesInfo, setPlegablesInfo] = useState({ total: 0, plegados: 0 });
+  useEffect(() => activarPlegables(document.getElementById('root'), { alCambiar: setPlegablesInfo }), []);
+  // V133: aviso de versión nueva del ERP (Vercel ha publicado otro build): el botón de recargar se pone naranja
+  const [versionNueva, setVersionNueva] = useState(false);
+  const [recargando, setRecargando] = useState(false);
+  useEffect(() => {
+    const actual = document.querySelector('script[type="module"][src*="/assets/"]')?.getAttribute('src');
+    if (!actual) return; // en desarrollo (vite dev) no hay build que comparar
+    let parado = false;
+    const mirar = async () => {
+      if (parado || document.visibilityState !== 'visible') return;
+      try {
+        const r = await fetch(`/?v=${Date.now()}`, { cache: 'no-store' });
+        if (!r.ok) return;
+        const m = (await r.text()).match(/<script[^>]*type="module"[^>]*src="(\/assets\/[^"]+\.js)"/);
+        if (!parado && m && m[1] !== actual) setVersionNueva(true);
+      } catch { /* sin conexión: ya mirará luego */ }
+    };
+    const t = setInterval(mirar, 5 * 60 * 1000);
+    document.addEventListener('visibilitychange', mirar);
+    return () => { parado = true; clearInterval(t); document.removeEventListener('visibilitychange', mirar); };
+  }, []);
+  const recargarERP = () => { setRecargando(true); window.location.reload(); };
   // V105: Ajustes en pestañas (general · usuarios y permisos · historial de cambios)
   const [ajustesTab, setAjustesTab] = useState('general');
   const [historial, setHistorial] = useState([]);
@@ -20195,7 +20224,7 @@ ${logoRootflow}^FS
 
                   {/* === DOS COLUMNAS: Germinación + Crecimiento === */}
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                    <Card className="p-5">
+                    <Card className="p-5" data-rf-abierto>{/* V133: tablero diario de producción, siempre abierto */}
                       <div className="flex items-center justify-between mb-3">
                         <h3 className="font-bold text-amber-900 flex items-center gap-2">🌱 En germinación ({enGerminacion.length})</h3>
                         <span className="text-xs text-neutral-500">{pctGerm}% capacidad</span>
@@ -20224,7 +20253,7 @@ ${logoRootflow}^FS
                       </div>
                     </Card>
 
-                    <Card className="p-5">
+                    <Card className="p-5" data-rf-abierto>{/* V133: tablero diario de producción, siempre abierto */}
                       <div className="flex items-center justify-between mb-3">
                         <h3 className="font-bold text-green-900 flex items-center gap-2">☀️ En crecimiento ({enCrecimiento.length})</h3>
                         <span className="text-xs text-neutral-500">{pctCrec}% capacidad</span>
@@ -20263,7 +20292,7 @@ ${logoRootflow}^FS
                   </div>
 
                   {/* === NEVERA: stock empaquetado + alertas de caducidad === */}
-                  <Card className="p-5">
+                  <Card className="p-5" data-rf-abierto>{/* V133: tablero diario de producción, siempre abierto */}
                     <div className="flex items-center justify-between mb-3">
                       <h3 className="font-bold text-cyan-900 flex items-center gap-2">❄️ Stock en nevera</h3>
                       <span className="text-xs text-neutral-500">{stockNevera} unidades en {productos.filter(p => p.estado_inventario === 'empaquetado' && (p.stock || 0) > 0).length} formatos</span>
@@ -34371,9 +34400,30 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
               <button onClick={() => setSidebarOpen(!sidebarOpen)} className={`md:hidden p-2 ${darkMode ? 'text-neutral-300 hover:bg-neutral-700' : 'text-neutral-600 hover:bg-neutral-100'} rounded-xl`}>
                 <Menu size={24} />
               </button>
-              <h2 className={`text-base md:text-lg font-bold capitalize ${darkMode ? 'text-white' : 'text-neutral-900'}`}>{activeSection}</h2>
+              <h2 className={`hidden sm:block text-base md:text-lg font-bold capitalize ${darkMode ? 'text-white' : 'text-neutral-900'}`}>{activeSection}</h2>{/* V133: en el móvil no cabe con los botones (la sección ya lleva su título) */}
             </div>
-            <div className="flex items-center gap-2 md:gap-3">
+            <div className="flex items-center gap-1 sm:gap-2 md:gap-3">
+              {/* V133: recargar el ERP (siempre en el móvil; en el ordenador solo si hay versión nueva) */}
+              {(versionNueva || recargando) && (
+                <button onClick={recargarERP} className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-orange-500 text-white text-sm font-semibold hover:bg-orange-600" title="Hay una versión nueva del ERP: recarga para verla">
+                  <RefreshCw size={15} className={recargando ? 'animate-spin' : ''} /> Nueva versión
+                </button>
+              )}
+              <button onClick={recargarERP} className={`md:hidden relative p-2 rounded-xl transition-colors ${versionNueva ? 'text-orange-500' : darkMode ? 'text-neutral-300 hover:bg-neutral-700' : 'text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100'}`} title={versionNueva ? 'Hay una versión nueva: recargar' : 'Recargar el ERP'} aria-label="Recargar el ERP">
+                <RefreshCw size={20} className={recargando ? 'animate-spin' : ''} />
+                {versionNueva && <span className="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-orange-500 ring-2 ring-white" />}
+              </button>
+              {/* V133: plegar o desplegar de golpe todos los recuadros de la sección */}
+              {plegablesInfo.total >= 2 && (
+                <button
+                  onClick={() => plegarTodos(plegablesInfo.plegados === 0)}
+                  className={`p-2 rounded-xl transition-colors ${darkMode ? 'text-neutral-300 hover:bg-neutral-700' : 'text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100'}`}
+                  title={plegablesInfo.plegados === 0 ? 'Plegar todo' : 'Desplegar todo'}
+                  aria-label={plegablesInfo.plegados === 0 ? 'Plegar todo' : 'Desplegar todo'}
+                >
+                  {plegablesInfo.plegados === 0 ? <ChevronsDownUp size={20} /> : <ChevronsUpDown size={20} />}
+                </button>
+              )}
               {/* Toggle modo oscuro */}
               <button 
                 onClick={toggleDarkMode} 
@@ -34711,7 +34761,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
             </div>
           </div>
         </header>
-        <div className="p-4 md:p-8">
+        <div className="p-4 md:p-8" data-rf-seccion={seccionVisible}>{/* V133: data-rf-seccion = zona de los bloques plegables (src/plegables.js) */}
           {/* V105: si el usuario no tiene permiso para la sección, no se pinta */}
           {!puedeVer(activeSection) && (
             <Card className="p-8 text-center max-w-lg mx-auto"><p className="text-4xl mb-2">🔒</p><p className="font-bold text-lg">No tienes acceso a esta sección</p><p className="text-sm text-neutral-500 mt-1">Pide a un administrador que te lo active en Ajustes → Usuarios y permisos.</p><Button className="mt-4 mx-auto" onClick={() => setActiveSection('dashboard')}>Ir al Dashboard</Button></Card>

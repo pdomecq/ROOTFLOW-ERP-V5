@@ -103,6 +103,12 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
   - El email (mailto): un texto distinto.
 - Objetivo: una única función que genere el HTML de la factura a partir de `calcularImportesAlbaran` (líneas, descuento, portes, base, IVA 4 %, RE, total, vencimiento, IBAN de `EMPRESA`). Que la usen la vista previa, la impresión o PDF, la factura agrupada y el email, y que el resultado salga igual pulses donde pulses.
 
+## 7. 🟡 Rendimiento y limpieza (propuesto el 10-dic con la V133)
+
+- **Carga inicial pesada**: el ERP baja 2,7 MB de JavaScript (740 KB comprimido) y abre 69 tablas con `useRealtime` al entrar, aunque solo se mire el Dashboard. En el móvil con datos se nota. Mejoras: cargar `xlsx`, `jszip` y los gráficos solo cuando se usan (`import()`), y que cada sección lea sus tablas al abrirla.
+- **30 tablas sin tiempo real** (ver 0b): lo que cambia otro usuario no se ve hasta recargar (ahora hay botón 🔄 en el móvil). Añadirlas a `supabase_realtime` con un SQL.
+- **Bloques plegables (V133)**: ver en el uso diario si algún recuadro debería empezar abierto y marcarlo con `data-rf-abierto`.
+
 ## 8. Ideas aparcadas (no pedidas todavía)
 
 - Remesas SEPA en formato pain.008 para el banco.
