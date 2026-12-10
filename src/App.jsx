@@ -631,6 +631,7 @@ const Modal = ({ title, children, onClose, size = "max-w-2xl" }) => (
 
 // V111: consejos de uso del ERP en la pantalla de carga (uno al azar, cambia cada 6 s si tarda)
 const CONSEJOS_ERP = [
+  ['🟢', 'Arriba a la derecha ves quién está en el ERP: bolita verde = lo está usando, ámbar = lo tiene abierto sin usar, gris = no está (al pasar el ratón, su último acceso).'], // V132
   ['⭐', 'El email de cada factura pide una reseña en Google como mucho una vez cada 90 días por cliente. Si a alguno no quieres pedírsela, marca «No pedir reseña» en su ficha.'], // V128
   ['📡', 'Con el IVA mensual, cada factura va a Hacienda por el SII en 4 días hábiles: Contabilidad → Impuestos → «📡 SII» te dice qué falta y lo envía.'], // V127
   ['🗂️', 'Al presentar un modelo (303, 111, 115, 390, 347, 200, cuentas…), sube su PDF en Contabilidad → Impuestos → «Modelos presentados»: queda guardado con quién y cuándo.'], // V126
@@ -3632,6 +3633,53 @@ const MainApp = () => {
     const eventos = ['pointerdown', 'keydown', 'visibilitychange'];
     eventos.forEach(ev => document.addEventListener(ev, apuntarActividad, { passive: true }));
     return () => eventos.forEach(ev => document.removeEventListener(ev, apuntarActividad));
+  }, [currentUser?.id]);
+
+  // V132: quién tiene el ERP abierto ahora (Realtime Presence: va por el websocket, no lee ni escribe la base de
+  // datos). Solo viaja el id del usuario y si está usando la pestaña; el nombre se busca en user_profiles.
+  // «ausente» = 10 min sin tocar nada o la pestaña en segundo plano.
+  const [presentes, setPresentes] = useState({}); // { [userId]: { activo, pestanas } }
+  const [presenciaOk, setPresenciaOk] = useState(false);
+  useEffect(() => {
+    const uid = currentUser?.id;
+    if (!uid) return;
+    let ausente = false, temporizador = null, unido = false, claves = '';
+    const canal = supabase.channel('erp-presencia', { config: { presence: { key: uid } } });
+    const publicar = () => {
+      if (!unido) return;
+      canal.track({ visible: document.visibilityState === 'visible', ausente }).catch(() => {});
+    };
+    const reiniciarAusencia = () => {
+      clearTimeout(temporizador);
+      if (ausente) { ausente = false; publicar(); }
+      temporizador = setTimeout(() => { ausente = true; publicar(); }, 10 * 60 * 1000);
+    };
+    canal.on('presence', { event: 'sync' }, () => {
+      const mapa = {};
+      for (const [k, metas] of Object.entries(canal.presenceState() || {})) {
+        mapa[k] = { activo: (metas || []).some(m => m.visible && !m.ausente), pestanas: (metas || []).length };
+      }
+      setPresentes(mapa);
+      // Si alguien entra o sale, se relee su «último acceso» (4 filas)
+      const nuevas = Object.keys(mapa).sort().join(',');
+      if (claves && nuevas !== claves) refetchUserProfiles();
+      claves = nuevas;
+    }).subscribe((estado) => {
+      if (estado === 'SUBSCRIBED') { unido = true; setPresenciaOk(true); publicar(); }
+      else if (estado === 'CHANNEL_ERROR' || estado === 'TIMED_OUT' || estado === 'CLOSED') { unido = false; setPresenciaOk(false); }
+    });
+    const eventos = ['pointerdown', 'keydown'];
+    eventos.forEach(ev => document.addEventListener(ev, reiniciarAusencia, { passive: true }));
+    document.addEventListener('visibilitychange', publicar);
+    reiniciarAusencia();
+    return () => {
+      clearTimeout(temporizador);
+      eventos.forEach(ev => document.removeEventListener(ev, reiniciarAusencia));
+      document.removeEventListener('visibilitychange', publicar);
+      unido = false;
+      supabase.removeChannel(canal);
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser?.id]);
 
   // Actualizar perfil de usuario
@@ -30078,11 +30126,46 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
     const d = new Date(iso), min = Math.round((Date.now() - d.getTime()) / 60000);
     const hora = d.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
     const dia = (x) => x.toLocaleDateString('sv-SE');
-    if (min < 15) return { texto: 'ahora mismo', ahora: true };
-    if (min < 60) return { texto: `hace ${min} min` };
+    // V132: `ahora` (< 15 min) solo se usa si no llega la presencia en tiempo real
+    if (min < 2) return { texto: 'hace un momento', ahora: true };
+    if (min < 60) return { texto: `hace ${min} min`, ahora: min < 15 };
     if (dia(d) === dia(new Date())) return { texto: `hoy ${hora}` };
     if (dia(d) === dia(new Date(Date.now() - 86400000))) return { texto: `ayer ${hora}` };
     return { texto: `${d.toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit', year: '2-digit' })} ${hora}` };
+  };
+  // V132: estado de un usuario: verde = usando el ERP ahora · ámbar = lo tiene abierto pero no lo usa (otra pestaña
+  // o 10 min sin tocar nada) · gris = no está (con su último acceso)
+  const estadoUsuario = (perfil) => {
+    const p = presentes[perfil.id];
+    const ultimo = textoUltimoAcceso(perfil.last_login);
+    if (perfil.id === currentUser?.id || p?.activo) return { color: 'bg-green-500', texto: 'En el ERP ahora', ahora: true };
+    if (p) return { color: 'bg-amber-400', texto: 'Tiene el ERP abierto, pero no lo está usando' };
+    if (!presenciaOk && ultimo?.ahora) return { color: 'bg-green-500', texto: `En el ERP (${ultimo.texto})`, ahora: true };
+    return { color: 'bg-neutral-300', texto: ultimo ? `Último acceso: ${ultimo.texto}` : 'Nunca ha entrado' };
+  };
+  // V132: iniciales de los demás usuarios con su bolita de estado, siempre a la vista en la barra de arriba
+  const COLOR_INICIAL = ['bg-indigo-500', 'bg-emerald-600', 'bg-sky-600', 'bg-rose-500', 'bg-violet-600'];
+  const renderPresenciaUsuarios = () => {
+    const otros = userProfiles.filter(u => u.activo !== false && u.id !== currentUser?.id);
+    if (!otros.length) return null;
+    const orden = { 'bg-green-500': 0, 'bg-amber-400': 1 };
+    const anillo = darkMode ? 'ring-neutral-800' : 'ring-white'; // borde del color de la barra
+    const lista = otros.map(u => ({ u, e: estadoUsuario(u) }))
+      .sort((a, b) => (orden[a.e.color] ?? 2) - (orden[b.e.color] ?? 2) || String(a.u.nombre || a.u.email).localeCompare(String(b.u.nombre || b.u.email)));
+    return (
+      <button onClick={() => { setActiveSection('ajustes'); setAjustesTab('usuarios'); }} className="flex items-center -space-x-1.5 px-1" title={lista.map(({ u, e }) => `${u.nombre || u.email}: ${e.texto}`).join('\n')}>
+        {lista.map(({ u, e }) => {
+          const nombre = u.nombre || u.email || '?';
+          const color = COLOR_INICIAL[[...String(u.email || nombre)].reduce((s, c) => s + c.charCodeAt(0), 0) % COLOR_INICIAL.length];
+          return (
+            <span key={u.id} className="relative inline-flex" title={`${nombre}: ${e.texto}`}>
+              <span className={`w-8 h-8 rounded-full ${color} ${e.color === 'bg-neutral-300' ? 'opacity-50' : ''} ring-2 ${anillo} flex items-center justify-center text-white text-sm font-bold`}>{nombre.slice(0, 1).toUpperCase()}</span>
+              <span className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full ${e.color} ring-2 ${anillo}`} />
+            </span>
+          );
+        })}
+      </button>
+    );
   };
   const renderUsuariosAjustes = () => {
     const sinSQL = userProfiles.length > 0 && !('permisos' in userProfiles[0]);
@@ -30104,7 +30187,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
           const secciones = seccionesDePerfil(perfil);
           const editable = soyAdmin && !sinSQL;
           // V131: antes salía la última vez que escribió la contraseña (Nico: julio) o la última renovación del token
-          const uso = yo ? { texto: 'ahora mismo', ahora: true } : textoUltimoAcceso(perfil.last_login);
+          const uso = estadoUsuario(perfil); // V132: con la presencia en tiempo real (verde / ámbar / gris)
           const contrasena = acceso?.ultimo_acceso ? `Último inicio de sesión con contraseña: ${new Date(acceso.ultimo_acceso).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' })}` : '';
           return (
             <Card key={perfil.id} className={`p-4 ${perfil.activo === false ? 'border-2 border-amber-300 bg-amber-50/40' : ''}`}>
@@ -30114,7 +30197,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
                   <div className="min-w-0">
                     <p className="font-bold">{perfil.nombre || 'Sin nombre'} {yo && <span className="text-xs text-neutral-400">(tú)</span>}</p>
                     <p className="text-xs text-neutral-500 break-all">{perfil.email}</p>
-                    <p className="text-xs text-neutral-500" title={contrasena}>{uso?.ahora ? <span className="text-green-700 font-semibold">● En el ERP ahora</span> : <>Último acceso: {uso?.texto || 'nunca'}</>}{acceso?.alta ? ` · alta ${formatDate(acceso.alta)}` : ''}</p>
+                    <p className="text-xs text-neutral-500 flex items-center gap-1.5" title={contrasena}><span className={`inline-block w-2.5 h-2.5 rounded-full ${uso.color}`} /><span className={uso.ahora ? 'text-green-700 font-semibold' : uso.color === 'bg-amber-400' ? 'text-amber-700 font-semibold' : ''}>{uso.texto}</span>{acceso?.alta ? ` · alta ${formatDate(acceso.alta)}` : ''}</p>
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -34521,9 +34604,12 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
                 )}
               </div>
               
+              {/* V132: quién está en el ERP (inicial y bolita de estado de cada usuario) */}
+              {renderPresenciaUsuarios()}
+
               {/* Menú de usuario */}
               <div className="relative">
-                <button 
+                <button
                   onClick={() => setShowUserMenu(!showUserMenu)}
                   className={`flex items-center gap-2 px-2 md:px-3 py-2 ${darkMode ? 'bg-neutral-700 hover:bg-neutral-600' : 'bg-neutral-100 hover:bg-neutral-200'} rounded-xl transition-colors`}
                 >
