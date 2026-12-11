@@ -14,7 +14,7 @@ import {
   Banknote, CalendarClock, PackageCheck, RotateCcw, Calculator, Sparkles, Globe, ExternalLink, Inbox, Camera
 } from 'lucide-react';
 import { Copy, ChevronsUpDown, ChevronsDownUp } from 'lucide-react'; // V133: plegar/desplegar todo
-import { reconstruirSaldos, resumenMensual, pagosRecurrentes, prevision as previsionTesoreria, saldoEn, diasCobro, clasificarMovimiento, TIPOS_MOVIMIENTO, planContabilizarBanco, lineasAsientoBanco, CONTRAPARTIDAS_BANCO, socioDeMovimiento } from './tesoreria.js'; // V107 · V108
+import { reconstruirSaldos, resumenMensual, pagosRecurrentes, prevision as previsionTesoreria, saldoEn, diasCobro, clasificarMovimiento, TIPOS_MOVIMIENTO, planContabilizarBanco, lineasAsientoBanco, CONTRAPARTIDAS_BANCO, socioDeMovimiento, conciliacionMensual, GRUPOS_CONTRAPARTIDA, textoReglaSugerido, reglaDeMovimiento, conceptoLegible, detalleConcepto } from './tesoreria.js'; // V107 · V108 · V137
 import { EMPRESA, LOGO_URL, PORTAL_CLIENTE_URL } from './empresa.js'; // V82
 import { calcularRentabilidad, mesesEntre } from './rentabilidad.js'; // V86
 import { periodoAnterior, puenteBeneficio, puenteResultados, barrasCascada, rioCaja } from './graficosRentabilidad.js'; // V110
@@ -735,6 +735,8 @@ const Modal = ({ title, children, onClose, size = "max-w-2xl" }) => (
 
 // V111: consejos de uso del ERP en la pantalla de carga (uno al azar, cambia cada 6 s si tarda)
 const CONSEJOS_ERP = [
+  ['🏦', 'En Tesorería tienes arriba la barra del BBVA para sincronizar o subir el extracto, y en «Contabilizar el banco» la conciliación con la 572 mes a mes, los pagos sin factura y un Excel para la asesoría.'], // V137
+  ['📌', 'En «Contabilizar el banco», elige la cuenta de un movimiento y pulsa 📌: el ERP recuerda la regla y los parecidos se proponen solos con esa cuenta.'], // V137
   ['⚡', 'Lo que guardan los demás te aparece solo en unos segundos, sin recargar. Si tenías el ERP en segundo plano, se pone al día al volver a él.'], // V134
   ['🔽', 'Los recuadros con título se pliegan y despliegan pulsando su título (la flechita). El ERP recuerda cómo los dejas; arriba tienes «Desplegar todo».'], // V133
   ['🔄', 'En el móvil tienes arriba el botón de recargar el ERP; se pone naranja cuando hay una versión nueva.'], // V133
@@ -1091,7 +1093,12 @@ const MainApp = () => {
   const [cargaMinima, setCargaMinima] = useState(true);
   useEffect(() => { const t = setTimeout(() => setCargaMinima(false), 2000); return () => clearTimeout(t); }, []);
   const [contaCuentas, setContaCuentas] = useState({}); // V108: contrapartida elegida por movimiento del banco
-  const [contaVerTodo, setContaVerTodo] = useState(false); // V108
+  // V137: «Contabilizar el banco»: pestaña, filtros, movimientos marcados y panel de reglas
+  const [cbTab, setCbTab] = useState('pendientes'); // 'pendientes' | 'revisar' | 'sinfactura' | 'mensual' | 'todos'
+  const [cbFiltro, setCbFiltro] = useState({ mes: '', q: '', signo: '', estado: '' });
+  const [cbSel, setCbSel] = useState({}); // { [movimiento.id]: true }
+  const [cbReglasAbiertas, setCbReglasAbiertas] = useState(false);
+  const [cbCuentaDif, setCbCuentaDif] = useState({}); // cuenta elegida para contabilizar la diferencia de un cobro
   const [contaTrabajando, setContaTrabajando] = useState(false); // V108
   const [rentTab, setRentTab] = useState('analisis'); // V88: 'analisis' | 'aprov' (aprovisionamientos)
   const [aprovLeyendo, setAprovLeyendo] = useState(null); // V88: gasto cuyas líneas está leyendo la IA
@@ -1595,6 +1602,7 @@ const MainApp = () => {
     '217': { nombre: 'Equipos informáticos', tipo: 'A', grupo: '2' },
     '218': { nombre: 'Elementos de transporte', tipo: 'A', grupo: '2' },
     '219': { nombre: 'Otro inmovilizado material', tipo: 'A', grupo: '2' },
+    '260': { nombre: 'Fianzas constituidas a largo plazo', tipo: 'A', grupo: '2' }, // V137: fianza del local
     '280': { nombre: 'Amortización acum. inmov. intangible', tipo: 'XA', grupo: '2' },
     '281': { nombre: 'Amortización acum. inmov. material', tipo: 'XA', grupo: '2' },
     // Grupo 3 - Existencias
@@ -2235,6 +2243,7 @@ const MainApp = () => {
     // Contabilidad: 572 (banco) y 5721 (Stripe pendiente de transferir)
     const saldoCuenta = (c) => Math.round(asientoLineasDB.filter(l => String(l.cuenta) === c).reduce((t, l) => t + (Number(l.debe) || 0) - (Number(l.haber) || 0), 0) * 100) / 100;
     const contable572 = saldoCuenta('572'), stripePendiente = saldoCuenta('5721');
+    const tarjeta5201 = saldoCuenta('5201'); // V137: al debe = se ha pagado a la tarjeta más de lo apuntado en gastos con tarjeta
     const mensual = resumenMensual(movimientosBanco, socios);
     const ult3 = mensual.slice(-4, -1).length ? mensual.slice(-4, -1) : mensual.slice(-3);
     const media = (k) => ult3.length ? ult3.reduce((t, m) => t + (m.porTipo[k] || 0), 0) / ult3.length : 0;
@@ -2246,7 +2255,7 @@ const MainApp = () => {
     const vencido = vivas.filter(f => String(f.fecha_vencimiento || '') < hoy).reduce((t, f) => t + Number(f.total), 0);
     const bancoDias = saldos.fechaUltimo ? Math.round((Date.parse(hoy) - Date.parse(saldos.fechaUltimo)) / 86400000) : null;
     return {
-      hoy, socios, saldos, saldoHoy, prev, recurrentes, recurrentesTodos, excluir, impuestos, iva303, m115, vtoQ, contable572, stripePendiente,
+      hoy, socios, saldos, saldoHoy, prev, recurrentes, recurrentesTodos, excluir, impuestos, iva303, m115, vtoQ, contable572, stripePendiente, tarjeta5201,
       mensual, salidasMes, cobrosMes, aportacionesMes: media('socios'), tarjetaMes: media('tarjeta_entrada'), umbral, min30,
       alerta: movimientosBanco.length > 0 && min30 < umbral, porCobrar, vencido, bancoDias, dso: diasCobro(facturas),
       mesesCaja: salidasMes > 0 ? saldoHoy / salidasMes : null,
@@ -2254,8 +2263,11 @@ const MainApp = () => {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [movimientosBanco, facturas, gastos, clientes, asientoLineasDB, ajustesSistema, userProfiles]);
   // V108: qué movimientos del banco faltan en la contabilidad (cálculo en src/tesoreria.js)
-  const planBanco = useMemo(() => planContabilizarBanco({ movs: movimientosBanco, gastos, aportaciones: aportacionesSocios, asientos: asientosDB, lineas: asientoLineasDB, socios: tesoreria.socios }),
-    [movimientosBanco, gastos, aportacionesSocios, asientosDB, asientoLineasDB, tesoreria.socios]);
+  // V137: reglas recordadas («Recordar para los parecidos») y avisos descartados, en ajustes_sistema (banco_reglas, banco_ignorar)
+  const bancoReglas = useMemo(() => { try { const v = JSON.parse(ajustesSistema.find(a => a.clave === 'banco_reglas')?.valor || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } }, [ajustesSistema]);
+  const bancoIgnorar = useMemo(() => { try { const v = JSON.parse(ajustesSistema.find(a => a.clave === 'banco_ignorar')?.valor || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } }, [ajustesSistema]);
+  const planBanco = useMemo(() => planContabilizarBanco({ movs: movimientosBanco, gastos, aportaciones: aportacionesSocios, asientos: asientosDB, lineas: asientoLineasDB, socios: tesoreria.socios, reglas: bancoReglas, ignorar: bancoIgnorar }),
+    [movimientosBanco, gastos, aportacionesSocios, asientosDB, asientoLineasDB, tesoreria.socios, bancoReglas, bancoIgnorar]);
   const albaranPedidos = albaranPedidosData || [];
   // V64 - Insumos
   const insumos = insumosData || [];
@@ -5790,6 +5802,14 @@ const MainApp = () => {
       setActiveSection('facturacion'); abrirBanco();
     })();
   }, []);
+  // V137: al entrar en Tesorería se lee el estado del BBVA (conexión, última sincronización, permiso) para su barra del banco
+  useEffect(() => {
+    if (activeSection !== 'tesoreria' || bancoEstado) return;
+    let vivo = true;
+    invocarBanco({ accion: 'admin_estado' }).then(r => { if (vivo) setBancoEstado(r); });
+    return () => { vivo = false; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSection]);
 
   const ESTADOS_MOV_BANCO = {
     sugerido: { label: 'Revisar', color: 'bg-amber-100 text-amber-800' },
@@ -5822,6 +5842,48 @@ const MainApp = () => {
           <span className="px-3 py-1.5 rounded-xl bg-neutral-900 text-white font-semibold">Abrir</span>
         </div>
       </button>
+    );
+  };
+  // V137: barra del banco en Tesorería: conexión con el BBVA, hasta cuándo están los movimientos y botones para sincronizar,
+  // renovar el permiso o subir un extracto sin salir de la pantalla
+  const renderBarraBanco = () => {
+    const b = bancoEstado;
+    const { revisar, alDia } = resumenBanco();
+    const hoy = new Date().toISOString().slice(0, 10);
+    const dias = alDia ? Math.round((Date.parse(`${hoy}T12:00:00Z`) - Date.parse(`${String(alDia).slice(0, 10)}T12:00:00Z`)) / 86400000) : null;
+    const viejo = dias === null || dias > 3;
+    const caduca = b?.conectado && b.valid_until ? Math.ceil((Date.parse(b.valid_until) - Date.now()) / 86400000) : null;
+    const renovar = caduca !== null && caduca <= 15;
+    const [chip, chipCls] = !b ? ['Comprobando…', 'bg-neutral-100 text-neutral-600'] : b.error ? ['Sin respuesta', 'bg-red-100 text-red-700'] : b.conectado ? ['● Conectado', 'bg-green-100 text-green-700'] : b.configurado ? ['Sin conectar', 'bg-amber-100 text-amber-800'] : ['Sin configurar', 'bg-neutral-100 text-neutral-600'];
+    const ocupado = !!bancoCargando;
+    return (
+      <div data-rf-no className={`p-3 sm:p-4 rounded-2xl border flex flex-wrap items-center gap-3 ${viejo || renovar ? 'bg-amber-50 border-amber-200' : 'bg-white border-neutral-200'}`}>
+        <div className="flex-1 min-w-[15rem]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-bold">🏦 {EMPRESA.banco || 'Banco'}</span>
+            <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${chipCls}`}>{chip}</span>
+            {b?.cuentas?.length > 0 && <span className="text-xs text-neutral-500 font-mono">{b.cuentas.map(c => c.iban).filter(Boolean).join(' · ')}</span>}
+          </div>
+          <p className="text-sm text-neutral-700 mt-0.5">
+            {alDia ? <>Movimientos al día hasta el <strong>{formatDate(alDia)}</strong>{dias > 0 ? ` (hace ${dias} día${dias === 1 ? '' : 's'})` : ' (hoy)'}</> : 'Todavía no hay movimientos del banco'}
+            {b?.ultima_sync ? ` · última sincronización: ${new Date(b.ultima_sync).toLocaleString('es-ES', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}` : ''}
+            {b?.conectado ? ' · se sincroniza solo a las 8:40 y a las 15:40' : ''}
+          </p>
+          {viejo && <p className="text-xs font-semibold text-amber-800 mt-0.5">⚠️ Sin actualizar: el saldo, la conciliación y los recordatorios de pago van con datos viejos. Sincroniza o sube el extracto.</p>}
+          {renovar && <p className="text-xs font-semibold text-red-700 mt-0.5">⛔ El permiso del BBVA {caduca < 0 ? 'ha caducado' : `caduca ${caduca === 0 ? 'hoy' : `en ${caduca} día${caduca === 1 ? '' : 's'}`} (${formatDate(b.valid_until)})`}: renuévalo para que siga sincronizando solo.</p>}
+          {b?.error && <p className="text-xs text-red-700 mt-0.5">❌ No se pudo comprobar la conexión: {b.error} <button className="underline font-semibold" onClick={() => invocarBanco({ accion: 'admin_estado' }).then(setBancoEstado)}>Reintentar</button></p>}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {revisar > 0 && <button onClick={abrirBanco} className="px-2.5 py-1 rounded-full bg-amber-500 text-white text-xs font-bold hover:bg-amber-600">{revisar} cobro{revisar === 1 ? '' : 's'} por revisar</button>}
+          {b?.conectado && <Button size="sm" onClick={sincronizarBanco} disabled={ocupado}>{bancoCargando === 'sincronizar' ? 'Sincronizando…' : '⟳ Sincronizar ahora'}</Button>}
+          {b?.configurado && (!b.conectado || renovar) && <Button size="sm" variant={b.conectado ? 'secondary' : 'primary'} onClick={conectarBBVA} disabled={ocupado}>{b.conectado ? '🔄 Renovar permiso' : '🔗 Conectar BBVA'}</Button>}
+          <label title="PDF o Excel descargado de la web del BBVA (Cuentas → Movimientos → Descargar)" className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border bg-white text-sm font-semibold ${ocupado ? 'opacity-60' : 'cursor-pointer hover:bg-neutral-50'}`}>
+            <Upload size={14} />{bancoCargando === 'importar' ? 'Leyendo el extracto…' : 'Subir extracto'}
+            <input type="file" accept=".pdf,.xlsx,.xls,.csv" className="hidden" disabled={ocupado} onChange={e => { subirExtracto(e.target.files?.[0]); e.target.value = ''; }} />
+          </label>
+          <Button size="sm" variant="ghost" onClick={abrirBanco}>Cobros y Stripe →</Button>
+        </div>
+      </div>
     );
   };
   const renderBancoCobros = () => {
@@ -30639,10 +30701,13 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
 
   // ==================== V107: TESORERÍA ====================
   // ==================== V108: CONTABILIZAR LOS MOVIMIENTOS DEL BANCO ====================
+  // V137: rediseño: indicadores, pestañas (por contabilizar, revisar, sin factura, conciliación mensual, todos), filtros,
+  // selección múltiple, reglas recordadas, duplicados, pagos a Hacienda en otra cuenta, cuadre BBVA ↔ 572 y Excel para la asesoría.
   const ALIAS_SOCIO = { socio_peri: 'Peri', socio_guzman: 'Guzmán', socio_nico: 'Nico' };
-  const nrmBanco = (t) => String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
-  const conceptoMovCorto = (m) => String(m.contraparte || m.concepto || '').replace(/\s*\/\/\s*/g, ' · ').replace(/\*{4,}\d*/g, '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  const nrmBanco = (t) => String(t || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+  const conceptoMovCorto = (m) => conceptoLegible(m).slice(0, 80); // V137: sin las partes genéricas del BBVA («ADEUDO A SU CARGO // …»)
   const cuentaElegidaBanco = (f) => contaCuentas[f.mov.id] || f.cuenta;
+  const nombreCuentaBanco = (c) => CONTRAPARTIDAS_BANCO[c] || PLAN_CUENTAS[c]?.nombre || c; // V137
   // Crea un asiento con sus líneas (si ya existe uno con esa referencia, no hace nada)
   const crearAsientoBanco = async ({ fecha, concepto, referencia, lineas }, numero) => {
     const { data: existe, error: e0 } = await supabase.from('asientos_contables').select('id').eq('referencia', referencia).limit(1);
@@ -30653,6 +30718,26 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
     const { error: e2 } = await supabase.from('asiento_lineas').insert(lineas.map(l => ({ ...l, asiento_id: a.id })));
     if (e2) { await supabase.from('asientos_contables').delete().eq('id', a.id); return { ok: false, error: e2.message }; }
     return { ok: true };
+  };
+  // V137: varios asientos seguidos con numeración correlativa; true si se crearon todos
+  const crearAsientosBanco = async (lista) => {
+    setContaTrabajando(true);
+    const errores = [];
+    try {
+      let num = parseInt(String(await generarIdSecuencial('asientos_contables', 'A', 1, 'numero')).replace(/\D/g, ''), 10) || 1;
+      for (const a of lista) {
+        const r = await crearAsientoBanco(a, `A${num}`);
+        if (!r.ok) errores.push(`${a.referencia}: ${r.error}`);
+        else if (!r.omitido) num++;
+      }
+    } catch (e) {
+      errores.push(String(e?.message || e));
+    } finally {
+      setContaTrabajando(false);
+      refetchAsientos(); refetchAsientoLineas();
+    }
+    if (errores.length) alert('❌ No se pudo crear el asiento:\n\n' + errores.join('\n'));
+    return !errores.length;
   };
   const lineasAportacion = (importe, socioClave) => {
     const imp = Math.round(Math.abs(Number(importe) || 0) * 100) / 100;
@@ -30671,7 +30756,8 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
       ...(aportaciones.length ? [`• ${aportaciones.length} aportación(es) de socios (${formatCurrency(aportaciones.reduce((t, a) => t + (Number(a.importe) || 0), 0))}) → 572 / 551`] : []),
       ...(regularizar ? [`• Saldo inicial del banco: ${formatCurrency(regularizar.diferencia)} contra la ${regularizar.cuenta}`] : []),
     ];
-    if (!window.confirm(`Se crearán ${total} asiento(s):\n\n${lineasTxt.join('\n')}\n\n¿Seguir?`)) return;
+    const sinFra = filas.filter(f => f.faltaGasto && ['628', '629'].includes(cuentaElegidaBanco(f))).length; // V137
+    if (!window.confirm(`Se crearán ${total} asiento(s):\n\n${lineasTxt.join('\n')}${sinFra ? `\n\n⚠️ ${sinFra} pago(s) irán sin factura: su IVA no se deduce.` : ''}\n\n¿Seguir?`)) return;
     setContaTrabajando(true);
     const errores = [];
     let hechos = 0;
@@ -30713,6 +30799,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
       errores.push(String(e?.message || e));
     } finally {
       setContaTrabajando(false);
+      setCbSel({}); // V137
       refetchAsientos(); refetchAsientoLineas(); refetchAportacionesSocios();
     }
     if (errores.length) alert(`⚠️ ${hechos} asiento(s) creados, pero ${errores.length} fallaron:\n\n${errores.slice(0, 10).join('\n')}`);
@@ -30732,14 +30819,19 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
     return true;
   };
   // Asientos de la 572 que no cuadran con el banco: de gastos borrados (se borran) y de gastos cambiados (se rehacen)
+  // V137: + asientos BAN- duplicados (el movimiento ya tiene su gasto, cobro o aportación) y de movimientos que ya no existen
   const arreglarAsientosBanco = async (lista) => {
     const borrar = lista.filter(x => x.tipo === 'gasto_borrado');
     const rehacer = lista.filter(x => x.tipo === 'gasto_descuadrado');
-    if (!window.confirm(`Voy a arreglar ${lista.length} asiento(s):\n\n${borrar.length ? `• Borrar ${borrar.length} asiento(s) de gastos que ya no existen (${formatCurrency(borrar.reduce((t, x) => t - x.importe, 0))} que restaban del banco)\n` : ''}${rehacer.length ? `• Rehacer ${rehacer.length} asiento(s) con el importe y la forma de pago actuales de su gasto\n` : ''}\n¿Seguir?`)) return;
+    const dobles = lista.filter(x => x.tipo === 'duplicado');
+    const huerfanos = lista.filter(x => x.tipo === 'ban_huerfano');
+    if (!window.confirm(`Voy a arreglar ${lista.length} asiento(s):\n\n${borrar.length ? `• Borrar ${borrar.length} asiento(s) de gastos que ya no existen (${formatCurrency(borrar.reduce((t, x) => t - x.importe, 0))} que restaban del banco)\n` : ''}${rehacer.length ? `• Rehacer ${rehacer.length} asiento(s) con el importe y la forma de pago actuales de su gasto\n` : ''}${dobles.length ? `• Borrar ${dobles.length} asiento(s) del banco duplicados (el movimiento ya está contabilizado con su gasto, cobro o aportación)\n` : ''}${huerfanos.length ? `• Borrar ${huerfanos.length} asiento(s) de movimientos del banco que ya no existen\n` : ''}\n¿Seguir?`)) return;
     setContaTrabajando(true);
     try {
       for (const x of borrar) await deshacerAsientoBanco(x.asiento.referencia, null);
       for (const x of rehacer) await rehacerAsientoGasto(x.gasto.id, x.gasto, proveedores.find(p => p.id === x.gasto.proveedor_id)?.nombre);
+      for (const x of dobles) await deshacerAsientoBanco(`BAN-${x.mov.id}`, null);
+      for (const x of huerfanos) await deshacerAsientoBanco(x.ref, null);
       alert('✅ Asientos arreglados.');
     } catch (e) {
       alert('❌ ' + (e?.message || e));
@@ -30762,10 +30854,12 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
     refetchAsientoLineas();
   };
   // Cargo sin gasto: abre el formulario de gasto relleno con el movimiento (su asiento ya paga contra la 572)
+  // V137: un ingreso de un proveedor (devolución) se registra como gasto en negativo: su factura de abono
   const registrarGastoDesdeMovimiento = (m) => {
     const t = nrmBanco(`${m.contraparte || ''} ${m.concepto || ''}`);
     const prov = proveedores.find(p => { const w = nrmBanco(p.nombre).split(' ').filter(x => x.length > 3); return w.length && w.some(x => t.includes(x)); });
-    setEditingItem({ fecha: String(m.fecha).slice(0, 10), concepto: conceptoMovCorto(m), proveedor_id: prov?.id || null, importe: Math.abs(Number(m.importe)), forma_pago: 'banco', pagado: true, categoria: prov?.categoria && categoriasGasto[prov.categoria] ? prov.categoria : 'otros', iva_tipo: 'general' });
+    const abono = Number(m.importe) > 0;
+    setEditingItem({ fecha: String(m.fecha).slice(0, 10), concepto: abono ? `Abono · ${conceptoMovCorto(m)}` : conceptoMovCorto(m), proveedor_id: prov?.id || null, importe: abono ? -Math.abs(Number(m.importe)) : Math.abs(Number(m.importe)), forma_pago: 'banco', pagado: true, categoria: prov?.categoria && categoriasGasto[prov.categoria] ? prov.categoria : 'otros', iva_tipo: 'general' });
     setShowModal('gasto');
   };
   // Gasto apuntado como «banco» que no está en el banco: casi siempre se pagó con la tarjeta de crédito
@@ -30776,37 +30870,479 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
     await rehacerAsientoGasto(g.id, { ...g, forma_pago: 'tarjeta_empresa' }, proveedores.find(p => p.id === g.proveedor_id)?.nombre);
     refetchGastos();
   };
+  // ---------- V137: reglas, avisos descartados y arreglos nuevos ----------
+  const recordarReglaBanco = async (f) => {
+    const cuenta = cuentaElegidaBanco(f);
+    if (!cuenta || cuenta === '5721') { alert('Elige primero la cuenta en el desplegable.'); return; }
+    const entra = Number(f.mov.importe) > 0;
+    const texto = window.prompt(`📌 Regla para los ${entra ? 'ingresos' : 'cargos'} parecidos a «${conceptoMovCorto(f.mov)}».\n\nLos que lleven estas palabras en el concepto irán a la ${cuenta} · ${nombreCuentaBanco(cuenta)} y entrarán en «Contabilizar lo propuesto».\nCambia las palabras si hace falta:`, textoReglaSugerido(f.mov));
+    if (!texto || !texto.trim()) return;
+    const signo = entra ? 1 : -1;
+    const prueba = reglaDeMovimiento(f.mov, [{ texto, cuenta, signo }]);
+    if (!prueba) { alert('⚠️ Esas palabras no salen en el concepto de este movimiento: la regla no se aplicaría. Prueba con otras.'); return; }
+    const otras = bancoReglas.filter(r => !(nrmBanco(r.texto) === nrmBanco(texto) && Number(r.signo || 0) === signo));
+    const ok = await guardarAjusteSistema('banco_reglas', JSON.stringify([...otras, { id: `r${Date.now()}`, texto: texto.trim(), cuenta, signo, creada: new Date().toISOString().slice(0, 10), por: String(user?.email || '').split('@')[0] }]));
+    if (ok) setContaCuentas(c => { const n = { ...c }; delete n[f.mov.id]; return n; });
+  };
+  const borrarReglaBanco = async (r) => {
+    if (!window.confirm(`¿Borrar la regla «${r.texto}» → ${r.cuenta}? Los movimientos que ya se contabilizaron con ella no cambian.`)) return;
+    await guardarAjusteSistema('banco_reglas', JSON.stringify(bancoReglas.filter(x => (r.id ? x.id !== r.id : x !== r))));
+  };
+  const ignorarAvisoBanco = async (clave) => {
+    if (!window.confirm('¿Descartar este aviso? No volverá a salir (abajo en «Revisar» puedes recuperar los descartados).')) return;
+    await guardarAjusteSistema('banco_ignorar', JSON.stringify([...new Set([...bancoIgnorar, clave])]));
+  };
+  // El cobro entró por otro importe que su factura (o sin su asiento COB-): se contabiliza la diferencia (BAN-<id>-D) o el cobro que falta
+  const contabilizarDiferenciaCobro = async (x, cuenta) => {
+    const m = x.mov;
+    const fecha = String(m.fecha).slice(0, 10);
+    if (x.tipo === 'cobro_sin_asiento') {
+      const fs = (x.facturas || []).map(id => facturas.find(f => f.id === id)).filter(Boolean);
+      const suma = Math.round(fs.reduce((t, f) => t + (Number(f.total) || 0), 0) * 100) / 100;
+      if (fs.length && fs.length === (x.facturas || []).length && Math.abs(suma - Number(m.importe)) < 0.01) {
+        if (!window.confirm(`Creo el asiento de cobro (572 banco / 430 clientes) de ${fs.map(f => f.id).join(', ')} con fecha ${formatDate(fecha)}.\n\n¿Seguir?`)) return;
+        await crearAsientosBanco(fs.map(f => {
+          const total = Math.round((Number(f.total) || 0) * 100) / 100;
+          const cli = clientes.find(c => c.id === f.cliente_id);
+          return { fecha, concepto: `Cobro Factura ${f.id}${cli?.nombre ? ' - ' + cli.nombre : ''}`, referencia: `COB-${f.id}`, lineas: [
+            { cuenta: '572', concepto: 'Bancos c/c', debe: total, haber: 0 },
+            { cuenta: '430', concepto: 'Clientes', debe: 0, haber: total },
+          ] };
+        }));
+        return;
+      }
+    }
+    const dif = Math.round((Number(x.diferencia) || 0) * 100) / 100;
+    if (!window.confirm(`Contabilizo ${formatCurrency(dif)} del ingreso del ${formatDate(fecha)} (${(x.facturas || []).join(', ')}) contra la ${cuenta} · ${nombreCuentaBanco(cuenta)}.\n\n¿Seguir?`)) return;
+    await crearAsientosBanco([{ fecha, concepto: `Banco: diferencia del cobro de ${(x.facturas || []).join(', ')}`, referencia: `BAN-${m.id}-D`, lineas: lineasAsientoBanco({ importe: dif }, cuenta, nombreCuentaBanco(cuenta)) }]);
+  };
+  // Pago a Hacienda contabilizado en otra cuenta (p. ej. retenciones 111/115 en la 4750 del IVA): se cambia la cuenta de la línea
+  const corregirCuentaHacienda = async (x) => {
+    if (!window.confirm(`Cambio el asiento ${x.asiento?.numero || ''} de la ${x.de} (${PLAN_CUENTAS[x.de]?.nombre || ''}) a la ${x.a} (${PLAN_CUENTAS[x.a]?.nombre || ''}).\n\n¿Seguir?`)) return;
+    const { error } = await supabase.from('asiento_lineas').update({ cuenta: x.a, concepto: PLAN_CUENTAS[x.a]?.nombre || x.a }).eq('asiento_id', x.asiento.id).eq('cuenta', x.de);
+    if (error) { alert('❌ ' + error.message); return; }
+    refetchAsientoLineas();
+  };
+  // Apunte de la 572 que en realidad fue en efectivo (una aportación entregada en mano): pasa a la 570 (caja)
+  const pasarApunteACaja = async (x) => {
+    if (!window.confirm(`${x.texto}.\n\nSi fue en efectivo, paso el asiento ${x.asiento?.numero || ''} de la 572 (banco) a la 570 (caja). ¿Seguir?`)) return;
+    const { error } = await supabase.from('asiento_lineas').update({ cuenta: '570', concepto: 'Caja, euros' }).eq('asiento_id', x.asiento.id).eq('cuenta', '572');
+    if (error) { alert('❌ ' + error.message); return; }
+    // V137: la aportación pasa también a «efectivo» (en Socios sale 💵 y ya no se busca en el banco)
+    const apo = String(x.ref || x.asiento?.referencia || '').match(/^APO-(\d+)$/);
+    if (apo) {
+      const { error: e2 } = await supabase.from('aportaciones_socios').update({ metodo: 'efectivo' }).eq('id', Number(apo[1]));
+      if (e2) alert('⚠️ El asiento ya está en la caja, pero no he podido marcar la aportación como efectivo: ' + e2.message);
+      else refetchAportacionesSocios();
+    }
+    refetchAsientoLineas();
+  };
+  // Pago contabilizado sin factura que ya tiene factura: se borra su asiento BAN- y se registra el gasto (con su asiento e IVA)
+  const sustituirPorGasto = async (f) => {
+    if (!window.confirm(`Borro el asiento sin factura (${f.asientos?.[0]?.numero || `BAN-${f.mov.id}`}) y abro el gasto relleno con este pago.\n\nAl guardarlo con su factura, su asiento lo sustituye y el IVA se deduce. Si cancelas, el movimiento vuelve a «Por contabilizar».`)) return;
+    const ok = await deshacerAsientoBanco(`BAN-${f.mov.id}`, null);
+    if (ok) registrarGastoDesdeMovimiento(f.mov);
+  };
+  // Excel para la asesoría: el libro del banco con su contabilización, el cuadre, la conciliación mensual, los pagos sin factura y lo pendiente de revisar
+  const exportarConciliacionBanco = async () => {
+    await cargarXLSX(); // V134
+    const pb = planBanco;
+    const ESTADO_TXT = { cobro: 'Cobro de factura', gasto: 'Pago de gasto', aportacion: 'Aportación de socio', asiento: 'Contabilizado', compensado: 'Se compensa', proponer: 'SIN ASIENTO' };
+    const d10 = (f) => String(f || '').slice(0, 10);
+    const libro = [...pb.filas].sort((a, b) => d10(a.mov.fecha).localeCompare(d10(b.mov.fecha)) || a.mov.id - b.mov.id).map(f => ({
+      Fecha: d10(f.mov.fecha), 'Fecha valor': d10(f.mov.fecha_valor), Concepto: f.mov.concepto || '', Ordenante: f.mov.contraparte || '',
+      Importe: Number(f.mov.importe), Saldo: f.mov.saldo === null || f.mov.saldo === undefined || f.mov.saldo === '' ? '' : Number(f.mov.saldo),
+      Tipo: TIPOS_MOVIMIENTO[f.tipo]?.label || f.tipo, Estado: ESTADO_TXT[f.estado] || f.estado,
+      Documento: f.estado === 'proponer' ? (f.nota || '') : (f.detalle || ''),
+      Asientos: (f.asientos || []).map(a => a.numero).filter(Boolean).join(', '),
+      Contrapartida: f.estado === 'proponer' ? `${cuentaElegidaBanco(f)} (propuesta)` : (f.cuentas || []).join(' + '),
+      'En la 572': f.estado === 'proponer' ? 0 : f.neto572,
+    }));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(libro), 'Movimientos');
+    const c = pb.cuadre;
+    if (c) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([
+      [`Conciliación bancaria · ${EMPRESA.nombre} · ${EMPRESA.banco}`], ['Fecha', c.fecha], [],
+      ['Saldo en el BBVA', c.saldoBanco],
+      ['− Movimientos del banco sin asiento', -c.sinAsiento],
+      ['+ Apuntes de la 572 que no están en el banco', c.enContaSinBanco],
+      ...(c.desglose || []).map(d => [`      ${d.label}${d.n > 1 ? ` (${d.n})` : ''}`, d.importe]),
+      ['+ Diferencia de antes del primer extracto (saldo inicial)', c.inicial],
+      ['− Diferencias de importe (cobros por más o por menos)', -c.importes],
+      ['− Sin explicar', -(c.sinExplicar || 0)],
+      ['= Saldo de la cuenta 572', c.saldo572],
+    ]), 'Cuadre');
+    const cm = conciliacionMensual({ movs: movimientosBanco, asientos: asientosDB, lineas: asientoLineasDB, plan: pb, hoy: tesoreria.hoy });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(cm.map(x => ({ Mes: x.mes, 'Saldo a': x.corte, Entradas: x.entradas, Salidas: x.salidas, 'Saldo BBVA': x.banco, 'Saldo 572': x.conta, Diferencia: x.diferencia, 'Sin asiento': x.sinAsiento, 'Desfase de fechas': x.desfase, 'Aún no en el banco': x.porLlegar, 'A revisar': x.resto, 'Cambio en el mes': x.cambio }))), 'Conciliación mensual');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(pb.sinFactura.length ? pb.sinFactura.map(f => ({ Fecha: d10(f.mov.fecha), Concepto: f.mov.concepto || '', Importe: Number(f.mov.importe), Cuenta: (f.cuentas || []).map(cc => `${cc} ${nombreCuentaBanco(cc)}`).join(' + '), Asiento: (f.asientos || []).map(a => a.numero).join(', ') })) : [{ Concepto: 'Ningún pago contabilizado sin factura' }]), 'Pagos sin factura');
+    const rev = [
+      ...pb.revisar.map(x => ({ Tipo: x.tipo, Detalle: x.texto, 'Efecto en la 572': x.importe || 0 })),
+      ...pb.gastosSinMovimiento.map(g => ({ Tipo: 'gasto_no_en_banco', Detalle: `${d10(g.fecha)} · ${g.concepto || g.id} · ${g.importe} € (pagado por banco y no sale en el BBVA)`, 'Efecto en la 572': -Number(g.importe) })),
+      ...pb.pendientes.map(f => ({ Tipo: 'sin_asiento', Detalle: `${d10(f.mov.fecha)} · ${conceptoMovCorto(f.mov)} · ${f.nota || ''}`, 'Efecto en la 572': Number(f.mov.importe) })),
+    ];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rev.length ? rev : [{ Detalle: 'Nada pendiente' }]), 'Pendiente');
+    XLSX.writeFile(wb, `Conciliacion_bancaria_${EMPRESA.cif}_${tesoreria.hoy}.xlsx`);
+  };
   const renderContabilizarBanco = () => {
     const pb = planBanco;
-    const eur = (n) => formatCurrency(n);
+    const eur = (n) => (n === null || n === undefined || isNaN(n) ? '—' : formatCurrency(n));
     const pendientes = pb.pendientes;
     const automaticas = pendientes.filter(f => !f.faltaGasto);
     const reg = pb.regularizacion && !pb.regularizacion.hecho && Math.abs(pb.regularizacion.diferencia) > 0.009 ? pb.regularizacion : null;
     const cuentaReg = contaCuentas.INICIO || '555';
-    const hayArreglos = pb.revisar.length > 0 || pb.gastosSinMovimiento.length > 0;
+    const hayArreglos = pb.revisar.some(x => Math.abs(x.importe || 0) > 0.009) || pb.gastosSinMovimiento.length > 0;
     const regAhora = reg && !hayArreglos ? reg : null; // el ajuste inicial se hace cuando ya no quedan asientos por arreglar
-    // Cómo quedaría la 572 si se contabiliza todo lo propuesto
-    const efectoPend = pendientes.reduce((t, f) => t + Number(f.mov.importe || 0), 0);
-    const efectoApo = pb.aportacionesSinAsiento.reduce((t, a) => t + Number(a.importe || 0), 0);
-    const quedaria = Math.round((tesoreria.contable572 + efectoPend + efectoApo + (reg ? reg.diferencia : 0)) * 100) / 100;
-    const todoHecho = !pendientes.length && !pb.aportacionesSinAsiento.length && !reg && !pb.revisar.length && !pb.gastosSinMovimiento.length;
-    const opciones = (actual) => [...new Set([...Object.keys(CONTRAPARTIDAS_BANCO), actual])];
-    const ESTADO = { cobro: ['💶', 'Cobro de factura', 'text-green-700'], gasto: ['🧾', 'Pago de un gasto', 'text-neutral-700'], aportacion: ['🤝', 'Aportación de socio', 'text-sky-700'], asiento: ['📒', 'Contabilizado', 'text-neutral-700'], compensado: ['↔️', 'Se compensa', 'text-neutral-500'], proponer: ['⏳', 'Sin asiento', 'text-amber-700'] };
-    const filasVer = contaVerTodo ? [...pb.filas].reverse() : [...pendientes].reverse();
+    const nRevisar = pb.revisar.length + pb.gastosSinMovimiento.length + pb.aportacionesSinAsiento.length + (reg ? 1 : 0);
+    const c = pb.cuadre;
+    const total = pb.filas.length;
+    const hechos = total - pendientes.length;
+    const pct = total ? Math.floor((hechos / total) * 1000) / 10 : 100;
+    const entra = pendientes.filter(f => Number(f.mov.importe) > 0).reduce((t, f) => t + Number(f.mov.importe), 0);
+    const sale = pendientes.filter(f => Number(f.mov.importe) < 0).reduce((t, f) => t - Number(f.mov.importe), 0);
+    const pendSinFactura = pendientes.filter(f => f.faltaGasto);
+    const sinFacturaTotal = pb.sinFactura.reduce((t, f) => t - Number(f.mov.importe), 0);
+    const sinJustificante = pb.filas.filter(f => f.estado === 'gasto').flatMap(f => (f.gastos || [f.gasto]).filter(g => g && !g.factura_url).map(g => ({ f, g })));
+    const tarjeta = tesoreria.tarjeta5201 || 0;
+    const fcorta = (d) => new Date(`${String(d).slice(0, 10)}T12:00:00`).toLocaleDateString('es-ES', { day: '2-digit', month: 'short', year: '2-digit' });
+    const mesLargo = (ym) => { const t = new Date(`${ym}-15T12:00:00`).toLocaleDateString('es-ES', { month: 'long', year: 'numeric' }); return t.charAt(0).toUpperCase() + t.slice(1); };
+    const ESTADO = { cobro: ['💶', 'Cobro de factura', 'bg-green-50 text-green-700 border-green-200'], gasto: ['🧾', 'Pago de gasto', 'bg-neutral-50 text-neutral-700 border-neutral-200'], aportacion: ['🤝', 'Aportación', 'bg-sky-50 text-sky-700 border-sky-200'], asiento: ['📒', 'Contabilizado', 'bg-neutral-50 text-neutral-700 border-neutral-200'], compensado: ['↔️', 'Se compensa', 'bg-neutral-50 text-neutral-500 border-neutral-200'], proponer: ['⏳', 'Sin asiento', 'bg-amber-50 text-amber-800 border-amber-200'] };
+    const btn = 'px-2 py-1 rounded-lg border bg-white text-xs font-semibold hover:bg-neutral-50 whitespace-nowrap disabled:opacity-50';
+    // filtros (por contabilizar y todos)
+    const fq = nrmBanco(cbFiltro.q);
+    const pasaFiltro = (f) => (!cbFiltro.mes || String(f.mov.fecha).slice(0, 7) === cbFiltro.mes)
+      && (!cbFiltro.signo || (cbFiltro.signo === 'entradas' ? Number(f.mov.importe) > 0 : Number(f.mov.importe) < 0))
+      && (!fq || nrmBanco(`${f.mov.concepto || ''} ${f.mov.contraparte || ''} ${f.detalle || ''} ${f.nota || ''} ${Math.abs(Number(f.mov.importe)).toFixed(2).replace('.', ',')}`).includes(fq));
+    const meses = [...new Set(pb.filas.map(f => String(f.mov.fecha).slice(0, 7)))].sort().reverse();
+    const hayFiltro = cbFiltro.q || cbFiltro.mes || cbFiltro.signo || cbFiltro.estado;
+    const badgeTipo = (tipo) => { const t = TIPOS_MOVIMIENTO[tipo]; return t ? <span className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded-md border bg-white text-neutral-600 whitespace-nowrap"><span className="w-2 h-2 rounded-full" style={{ background: t.color }} />{t.label}</span> : null; };
+    const selectCuenta = (f) => {
+      const actual = cuentaElegidaBanco(f);
+      const enGrupos = GRUPOS_CONTRAPARTIDA.some(([, cs]) => cs.includes(actual));
+      return (
+        <select value={actual} onChange={e => setContaCuentas(x => ({ ...x, [f.mov.id]: e.target.value }))} className="border rounded-lg px-2 py-1.5 text-xs bg-white w-full md:w-64 min-w-0">
+          {!enGrupos && <option value={actual}>{actual} · {nombreCuentaBanco(actual)}</option>}
+          {GRUPOS_CONTRAPARTIDA.map(([g, cs]) => <optgroup key={g} label={g}>{cs.map(cc => <option key={cc} value={cc}>{cc} · {CONTRAPARTIDAS_BANCO[cc]}</option>)}</optgroup>)}
+        </select>
+      );
+    };
+    const kpi = (titulo, valor, sub, tono, onClick) => (
+      <button type="button" onClick={onClick || undefined} className={`text-left p-3 rounded-xl border bg-white ${onClick ? 'hover:shadow-sm' : 'cursor-default'} ${tono || ''}`}>
+        <p className="text-[11px] font-bold uppercase tracking-wide text-neutral-500">{titulo}</p>
+        <p className="text-xl font-black mt-0.5 tabular-nums">{valor}</p>
+        <div className="text-xs text-neutral-600 mt-0.5">{sub}</div>
+      </button>
+    );
+    const barraFiltros = (conEstado) => (
+      <div className="px-4 py-2 border-b flex flex-wrap items-center gap-2">
+        <input value={cbFiltro.q} onChange={e => setCbFiltro(x => ({ ...x, q: e.target.value }))} placeholder="Buscar concepto, ordenante o importe…" className="flex-1 min-w-[10rem] px-3 py-1.5 border rounded-lg text-sm" />
+        <select value={cbFiltro.mes} onChange={e => setCbFiltro(x => ({ ...x, mes: e.target.value }))} className="px-2 py-1.5 border rounded-lg text-sm bg-white">
+          <option value="">Todos los meses</option>
+          {meses.map(m => <option key={m} value={m}>{mesLargo(m)}</option>)}
+        </select>
+        <div className="inline-flex rounded-lg border bg-white p-0.5 text-xs font-semibold">
+          {[['', 'Todo'], ['entradas', 'Entradas'], ['salidas', 'Salidas']].map(([k, l]) => <button key={k || 'todo'} onClick={() => setCbFiltro(x => ({ ...x, signo: k }))} className={`px-2.5 py-1 rounded-md ${cbFiltro.signo === k ? 'bg-neutral-900 text-white' : 'text-neutral-600 hover:bg-neutral-100'}`}>{l}</button>)}
+        </div>
+        {conEstado && (
+          <select value={cbFiltro.estado} onChange={e => setCbFiltro(x => ({ ...x, estado: e.target.value }))} className="px-2 py-1.5 border rounded-lg text-sm bg-white">
+            <option value="">Todos los estados</option>
+            {Object.entries(ESTADO).map(([k, [ico, l]]) => <option key={k} value={k}>{ico} {l}</option>)}
+          </select>
+        )}
+        {hayFiltro && <button onClick={() => setCbFiltro({ mes: '', q: '', signo: '', estado: '' })} className="text-xs text-neutral-500 hover:text-neutral-800">Quitar filtros</button>}
+      </div>
+    );
+    const filaPendiente = (f) => {
+      const m = f.mov;
+      const imp = Number(m.importe);
+      return (
+        <div key={m.id} className={`px-4 py-3 flex flex-wrap items-center gap-x-3 gap-y-2 ${cbSel[m.id] ? 'bg-orange-50' : 'hover:bg-neutral-50'}`}>
+          <input type="checkbox" checked={!!cbSel[m.id]} onChange={e => setCbSel(x => ({ ...x, [m.id]: e.target.checked }))} aria-label="Seleccionar" />
+          <span className="hidden sm:block w-16 shrink-0 text-xs text-neutral-500 tabular-nums">{fcorta(m.fecha)}</span>
+          <div className="flex-1 min-w-[11rem] sm:min-w-[12rem]">
+            <p className="text-sm font-medium truncate" title={m.concepto}>{conceptoMovCorto(m)}{detalleConcepto(m) && <span className="font-normal text-neutral-500"> · {detalleConcepto(m)}</span>}</p>
+            <div className="flex flex-wrap items-center gap-1.5 mt-1">
+              <span className="sm:hidden text-[11px] text-neutral-500 tabular-nums">{fcorta(m.fecha)}</span>
+              {badgeTipo(f.tipo)}
+              {f.regla && <span className="text-[11px] px-1.5 py-0.5 rounded-md bg-violet-50 text-violet-700 border border-violet-200">📌 Regla</span>}
+              <span className={`text-[12px] ${f.faltaGasto ? 'text-amber-800' : 'text-neutral-600'}`}>{f.faltaGasto ? '⚠️ ' : ''}{f.nota}{f.socio ? ` (${ALIAS_SOCIO[f.socio]})` : ''}</span>
+            </div>
+          </div>
+          <span className={`w-24 text-right tabular-nums whitespace-nowrap font-bold text-sm ${imp < 0 ? 'text-red-700' : 'text-green-700'}`}>{eur(imp)}</span>
+          <div className="flex flex-wrap items-center gap-1.5 w-full md:w-auto">
+            {selectCuenta(f)}
+            {f.faltaGasto && <button onClick={() => registrarGastoDesdeMovimiento(m)} className={btn}>🧾 {imp > 0 ? 'Registrar abono' : 'Registrar gasto'}</button>}
+            <button disabled={contaTrabajando} onClick={() => contabilizarBanco({ filas: [f] })} className="px-2.5 py-1.5 rounded-lg bg-orange-500 text-white text-xs font-semibold hover:bg-orange-600 whitespace-nowrap disabled:opacity-50">Contabilizar</button>
+            {!f.socio && <button onClick={() => recordarReglaBanco(f)} title="Recordar esta cuenta para los movimientos parecidos" className={btn}>📌</button>}
+          </div>
+        </div>
+      );
+    };
+    const ICO = { gasto_borrado: '🗑️', gasto_descuadrado: '🔁', duplicado: '👯', ban_huerfano: '🗑️', cobro_sin_ingreso: '💶', cobro_importe: '💶', cobro_sin_asiento: '💶', hacienda_cuenta: '🏛️', aportacion_sin_ingreso: '🤝', apunte_sin_movimiento: '❓' };
+    const accionesRevisar = (x) => {
+      switch (x.tipo) {
+        case 'gasto_borrado':
+        case 'ban_huerfano': return <button className={btn} disabled={contaTrabajando} onClick={() => arreglarAsientosBanco([x])}>Borrar asiento</button>;
+        case 'gasto_descuadrado': return <button className={btn} disabled={contaTrabajando} onClick={() => arreglarAsientosBanco([x])}>Rehacer asiento</button>;
+        case 'duplicado': return <><button className={btn} disabled={contaTrabajando} onClick={() => arreglarAsientosBanco([x])}>Borrar el duplicado ({x.asiento?.numero || `BAN-${x.mov.id}`})</button><button className={btn} onClick={() => ignorarAvisoBanco(`dup-${x.mov.id}`)}>No es duplicado</button></>;
+        case 'cobro_sin_ingreso': return <><button className={btn} onClick={() => arreglarCobroSinIngreso(x, 'pendiente')}>No se ha cobrado</button><button className={btn} onClick={() => arreglarCobroSinIngreso(x, 'caja')}>Fue en efectivo (caja)</button></>;
+        case 'cobro_importe': {
+          const cta = cbCuentaDif[x.mov.id] || (x.diferencia > 0 ? '759' : '626');
+          return (<>
+            <select value={cta} onChange={e => setCbCuentaDif(cc => ({ ...cc, [x.mov.id]: e.target.value }))} className="border rounded-lg px-2 py-1 text-xs bg-white">{['759', '430', '626', '555'].map(cc => <option key={cc} value={cc}>{cc} · {nombreCuentaBanco(cc)}</option>)}</select>
+            <button className={btn} disabled={contaTrabajando} onClick={() => contabilizarDiferenciaCobro(x, cta)}>Contabilizar la diferencia</button>
+            <button className={btn} onClick={() => ignorarAvisoBanco(`dif-${x.mov.id}`)}>Ignorar</button>
+          </>);
+        }
+        case 'cobro_sin_asiento': return <button className={btn} disabled={contaTrabajando} onClick={() => contabilizarDiferenciaCobro(x, '430')}>Crear el asiento del cobro</button>;
+        case 'hacienda_cuenta': return <><button className={btn} onClick={() => corregirCuentaHacienda(x)}>Pasar a la {x.a}</button><button className={btn} onClick={() => ignorarAvisoBanco(`hac-${x.mov.id}`)}>Está bien así</button></>;
+        case 'aportacion_sin_ingreso': return <><button className={btn} onClick={() => pasarApunteACaja(x)}>Fue en efectivo (caja)</button><button className={btn} onClick={() => ignorarAvisoBanco(`apunte-${x.asiento.id}`)}>Ignorar</button></>;
+        case 'apunte_sin_movimiento': return <button className={btn} onClick={() => ignorarAvisoBanco(`apunte-${x.asiento.id}`)}>Ignorar</button>;
+        default: return null;
+      }
+    };
+    const seguros = pb.revisar.filter(x => ['gasto_borrado', 'gasto_descuadrado', 'duplicado', 'ban_huerfano'].includes(x.tipo));
+    const TABS = [['pendientes', 'Por contabilizar', pendientes.length], ['revisar', 'Revisar', nRevisar], ['sinfactura', 'Sin factura', pb.sinFactura.length + pendSinFactura.length + sinJustificante.length], ['mensual', 'Conciliación mensual', null], ['todos', 'Todos', total]];
+
+    // ---- pestaña: por contabilizar ----
+    const verPendientes = () => {
+      const lista = pendientes.filter(pasaFiltro).reverse();
+      const sel = lista.filter(f => cbSel[f.mov.id]);
+      const todos = lista.length > 0 && sel.length === lista.length;
+      return (
+        <>
+          {barraFiltros(false)}
+          {lista.length > 0 && (
+            <div className="px-4 py-2 border-b bg-neutral-50 flex flex-wrap items-center gap-3 text-sm">
+              <label className="flex items-center gap-2 font-semibold cursor-pointer">
+                <input type="checkbox" checked={todos} onChange={e => setCbSel(e.target.checked ? Object.fromEntries(lista.map(f => [f.mov.id, true])) : {})} />
+                {sel.length ? `${sel.length} seleccionado${sel.length === 1 ? '' : 's'} · ${eur(sel.reduce((t, f) => t + Number(f.mov.importe), 0))}` : `Seleccionar ${lista.length === 1 ? 'el movimiento' : `los ${lista.length}`}`}
+              </label>
+              {sel.length > 0 && <Button size="sm" disabled={contaTrabajando} onClick={() => contabilizarBanco({ filas: sel })}>{contaTrabajando ? 'Contabilizando…' : `Contabilizar seleccionados (${sel.length})`}</Button>}
+              {sel.some(f => f.faltaGasto) && <span className="text-xs font-semibold text-amber-800">⚠️ {sel.filter(f => f.faltaGasto).length} sin factura: irán sin IVA deducible</span>}
+            </div>
+          )}
+          {!pendientes.length
+            ? <p className="p-6 text-center text-sm font-semibold text-green-700">✓ Todos los movimientos del BBVA tienen su asiento.</p>
+            : !lista.length ? <p className="p-6 text-center text-sm text-neutral-500">Ningún movimiento con estos filtros.</p>
+              : <div className="divide-y">{lista.map(filaPendiente)}</div>}
+        </>
+      );
+    };
+
+    // ---- pestaña: revisar ----
+    const verRevisar = () => (
+      <div className="divide-y">
+        {nRevisar === 0 && <p className="p-6 text-center text-sm font-semibold text-green-700">✓ Nada que corregir: cada apunte de la 572 tiene su movimiento en el BBVA.</p>}
+        {pb.revisar.length > 0 && (
+          <div className="p-4 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm font-semibold text-red-800">🔧 {pb.revisar.length} apunte{pb.revisar.length === 1 ? '' : 's'} de la contabilidad que no {pb.revisar.length === 1 ? 'cuadra' : 'cuadran'} con el banco</p>
+              {seguros.length > 0 && <Button size="sm" disabled={contaTrabajando} onClick={() => arreglarAsientosBanco(seguros)}>Arreglar los seguros ({seguros.length})</Button>}
+            </div>
+            {pb.revisar.map((x, i) => (
+              <div key={`${x.tipo}-${x.asiento?.id || x.mov?.id || i}`} className="rounded-xl border border-red-200 bg-red-50 p-3 flex flex-wrap items-center gap-2 text-sm">
+                <span className="flex-1 min-w-[14rem] text-neutral-800">{ICO[x.tipo] || '⚠️'} {x.texto}{Math.abs(x.importe || 0) > 0.009 ? <span className="text-red-700"> · descuadra la 572 en {eur(x.importe)}</span> : null}</span>
+                <div className="flex flex-wrap gap-1.5">{accionesRevisar(x)}</div>
+              </div>
+            ))}
+            {seguros.length > 0 && <p className="text-xs text-red-800">⚠️ «Arreglar los seguros» borra los asientos de gastos que ya no existen y los duplicados, y rehace los que no cuadran con su gasto. Hazlo antes de ajustar el saldo inicial.</p>}
+          </div>
+        )}
+        {pb.gastosSinMovimiento.length > 0 && (
+          <div className="p-4">
+            <p className="text-sm font-semibold text-amber-800">⚠️ {pb.gastosSinMovimiento.length} gasto{pb.gastosSinMovimiento.length === 1 ? '' : 's'} apuntado{pb.gastosSinMovimiento.length === 1 ? '' : 's'} como pagado{pb.gastosSinMovimiento.length === 1 ? '' : 's'} por banco que no sale{pb.gastosSinMovimiento.length === 1 ? '' : 'n'} en el BBVA ({eur(pb.gastosSinMovimiento.reduce((t, g) => t + Number(g.importe || 0), 0))})</p>
+            <p className="text-xs text-amber-800 mb-2">Si se pagó con la tarjeta de crédito, pásalo a tarjeta. Si aún no está pagado, edítalo y quita «pagado». Si lo pagó un socio, cambia la forma de pago a ese socio.</p>
+            <div className="space-y-1">
+              {pb.gastosSinMovimiento.map(g => (
+                <div key={g.id} className="flex flex-wrap items-center gap-2 text-sm">
+                  <span className="w-20 whitespace-nowrap text-neutral-500 tabular-nums">{fcorta(g.fecha)}</span>
+                  <span className="flex-1 min-w-[8rem] truncate">{g.concepto || g.proveedor || `Gasto ${g.id}`}</span>
+                  <span className="tabular-nums font-semibold">{eur(g.importe)}</span>
+                  <button onClick={() => pasarGastoATarjeta(g)} className={btn}>💳 Fue con tarjeta</button>
+                  <button onClick={() => { setEditingItem(g); setShowModal('gasto'); }} className={btn}>Editar</button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        {pb.aportacionesSinAsiento.length > 0 && (
+          <div className="px-4 py-3 bg-sky-50 text-sm">🤝 <strong>{pb.aportacionesSinAsiento.length} aportación(es) de socios</strong> apuntadas en Socios sin asiento ({eur(pb.aportacionesSinAsiento.reduce((t, a) => t + Number(a.importe || 0), 0))}): van en «Contabilizar lo propuesto» como 572 (banco) / 551 (cuenta con el socio).</div>
+        )}
+        {reg && (
+          <div className="px-4 py-3 bg-amber-50 text-sm flex flex-wrap items-center gap-2">
+            <span>🏁 <strong>Saldo inicial:</strong> el {formatDate(reg.fecha)} el BBVA tenía {eur(reg.saldoBanco)} y la contabilidad (con las aportaciones) {eur(reg.saldoContable)}. Ajuste de <strong>{eur(reg.diferencia)}</strong> contra</span>
+            <select value={cuentaReg} onChange={e => setContaCuentas(cc => ({ ...cc, INICIO: e.target.value }))} className="border rounded-lg px-2 py-1 text-xs bg-white">
+              {['555', '551', '5201', '100'].map(cc => <option key={cc} value={cc}>{cc} · {PLAN_CUENTAS[cc]?.nombre || CONTRAPARTIDAS_BANCO[cc]}</option>)}
+            </select>
+            <span className="text-xs text-neutral-600">(lo que pasó en la cuenta antes del primer extracto: si no sabes qué es, déjalo en la 555 y revisadlo con la asesoría)</span>
+            {hayArreglos && <span className="text-sm text-amber-800">⏳ Se hará cuando arregles lo de arriba (el importe puede cambiar).</span>}
+          </div>
+        )}
+        {pb.enCamino.length > 0 && (
+          <div className="px-4 py-3 text-sm text-neutral-700">🕑 {pb.enCamino.length} gasto{pb.enCamino.length === 1 ? '' : 's'} de los últimos días aún no {pb.enCamino.length === 1 ? 'ha llegado' : 'han llegado'} al banco ({pb.enCamino.map(x => `${x.asiento.numero || x.ref} ${eur(-x.importe)}`).join(', ')}): sincroniza en unos días.</div>
+        )}
+        {bancoIgnorar.length > 0 && (
+          <div className="px-4 py-2 text-xs text-neutral-500 flex flex-wrap items-center gap-2">{bancoIgnorar.length} aviso{bancoIgnorar.length === 1 ? '' : 's'} descartado{bancoIgnorar.length === 1 ? '' : 's'}.<button className="underline hover:text-neutral-800" onClick={async () => { if (window.confirm('¿Volver a mostrar los avisos descartados?')) await guardarAjusteSistema('banco_ignorar', '[]'); }}>Recuperarlos</button></div>
+        )}
+      </div>
+    );
+
+    // ---- pestaña: sin factura ----
+    const verSinFactura = () => (
+      <div className="p-4 space-y-5">
+        <p className="text-sm text-amber-800">⚠️ Un pago sin factura no deduce IVA y, si Hacienda revisa, puede no admitirse como gasto. Pide la factura y regístrala: su asiento sustituye al del banco. Las comisiones, los impuestos y los intereses no llevan factura (vale el extracto).</p>
+        {pendSinFactura.length > 0 && (
+          <div>
+            <p className="text-sm font-bold mb-1">Por contabilizar, sin gasto registrado ({pendSinFactura.length} · {eur(pendSinFactura.reduce((t, f) => t + Math.abs(Number(f.mov.importe)), 0))})</p>
+            <div className="divide-y border rounded-xl overflow-hidden">{pendSinFactura.map(filaPendiente)}</div>
+          </div>
+        )}
+        <div>
+          <p className="text-sm font-bold mb-1">Ya contabilizados sin factura ({pb.sinFactura.length} · {eur(sinFacturaTotal)})</p>
+          {!pb.sinFactura.length ? <p className="text-sm text-green-700">✓ Ninguno.</p> : (
+            <div className="divide-y border rounded-xl overflow-hidden">
+              {[...pb.sinFactura].reverse().map(f => (
+                <div key={f.mov.id} className="px-3 py-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+                  <span className="w-16 text-xs text-neutral-500 tabular-nums">{fcorta(f.mov.fecha)}</span>
+                  <span className="flex-1 min-w-[10rem] truncate" title={f.mov.concepto}>{conceptoMovCorto(f.mov)}<span className="text-xs text-neutral-500"> · {(f.cuentas || []).map(cc => `${cc} ${nombreCuentaBanco(cc)}`).join(' + ')} · {f.asientos?.[0]?.numero}</span></span>
+                  <span className="w-24 text-right tabular-nums font-semibold text-red-700">{eur(f.mov.importe)}</span>
+                  <button onClick={() => sustituirPorGasto(f)} className={btn}>🧾 Registrar con factura</button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+        {sinJustificante.length > 0 && (
+          <div>
+            <p className="text-sm font-bold mb-1">Gastos pagados por el banco sin la factura adjunta ({sinJustificante.length})</p>
+            <div className="divide-y border rounded-xl overflow-hidden">
+              {sinJustificante.map(({ f, g }) => (
+                <div key={`${f.mov.id}-${g.id}`} className="px-3 py-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+                  <span className="w-16 text-xs text-neutral-500 tabular-nums">{fcorta(g.fecha)}</span>
+                  <span className="flex-1 min-w-[10rem] truncate">{g.concepto || g.proveedor || `Gasto ${g.id}`}</span>
+                  <span className="w-24 text-right tabular-nums font-semibold">{eur(g.importe)}</span>
+                  <button onClick={() => { setEditingItem(g); setShowModal('gasto'); }} className={btn}>📎 Adjuntar factura</button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+
+    // ---- pestaña: conciliación mensual ----
+    const verMensual = () => {
+      const cm = conciliacionMensual({ movs: movimientosBanco, asientos: asientosDB, lineas: asientoLineasDB, plan: pb, hoy: tesoreria.hoy });
+      const chip = (cls, txt) => <span className={`px-1.5 py-0.5 rounded border ${cls}`}>{txt}</span>;
+      return (
+        <div className="p-4 space-y-4">
+          {c && (
+            <div className="rounded-xl border overflow-hidden max-w-2xl">
+              <div className="px-3 py-2 bg-neutral-50 border-b text-sm font-bold flex flex-wrap justify-between gap-2"><span>Estado de conciliación a {formatDate(c.fecha)}</span>{c.cuadra ? <span className="text-green-700">✓ Cuadra</span> : <span className="text-amber-800">Diferencia {eur(c.diferencia)}</span>}</div>
+              {[
+                ['Saldo en el BBVA', c.saldoBanco, 'font-semibold', null],
+                ['− Movimientos del banco aún sin asiento', -c.sinAsiento, '', 'pendientes'],
+                ['+ Apuntes de la 572 que no están en el banco', c.enContaSinBanco, '', 'revisar', c.desglose || []],
+                ['+ Diferencia de antes del primer extracto (saldo inicial)', c.inicial, '', 'revisar'],
+                ['− Diferencias de importe (cobros por más o por menos)', -c.importes, '', 'revisar'],
+                ['− Sin explicar', -(c.sinExplicar || 0), 'text-red-700 font-semibold', null],
+              ].filter(([, v], i) => i === 0 || Math.abs(v) > 0.009).map(([l, v, cls, tab, sub]) => (
+                <div key={l} className={`border-b ${cls}`}>
+                  <div className="px-3 py-1.5 flex justify-between gap-3 text-sm">
+                    {tab ? <button className="text-left underline decoration-dotted underline-offset-2 hover:text-orange-700" onClick={() => setCbTab(tab)}>{l}</button> : <span>{l}</span>}
+                    <span className="tabular-nums">{eur(v)}</span>
+                  </div>
+                  {(sub || []).map(d => <div key={d.motivo} className="pl-7 pr-3 pb-1 flex justify-between gap-3 text-xs text-neutral-600"><span>{d.label}{d.n > 1 ? ` (${d.n})` : ''}</span><span className="tabular-nums">{eur(d.importe)}</span></div>)}
+                </div>
+              ))}
+              <div className="px-3 py-2 flex justify-between gap-3 text-sm font-bold bg-neutral-50"><span>= Saldo de la cuenta 572 (contabilidad)</span><span className="tabular-nums">{eur(c.saldo572)}</span></div>
+              {!c.cuadra && Math.abs(c.sinExplicar || 0) < 0.01 && <p className="px-3 py-1.5 text-xs text-green-700 border-t">✓ Toda la diferencia está explicada: contabiliza lo pendiente y arregla lo de «Revisar» y cuadrará.</p>}
+            </div>
+          )}
+          <div className="overflow-x-auto border rounded-xl">
+            <table className="w-full text-sm">
+              <thead className="bg-neutral-50 border-b text-[11px] font-bold uppercase text-neutral-500">
+                <tr><th className="px-3 py-2 text-left">Mes</th><th className="px-3 py-2 text-right">Entradas</th><th className="px-3 py-2 text-right">Salidas</th><th className="px-3 py-2 text-right">Saldo BBVA</th><th className="px-3 py-2 text-right">Saldo 572</th><th className="px-3 py-2 text-right">Diferencia</th><th className="px-3 py-2 text-left">Por qué</th></tr>
+              </thead>
+              <tbody>
+                {[...cm].reverse().map(x => {
+                  const ok = x.diferencia !== null && Math.abs(x.diferencia) < 0.01;
+                  return (
+                    <tr key={x.mes} className="border-b align-top">
+                      <td className="px-3 py-2 font-semibold whitespace-nowrap">{mesLargo(x.mes)}{!x.cerrado && <span className="text-[11px] font-normal text-neutral-500"> · al {fcorta(x.corte)}</span>}</td>
+                      <td className="px-3 py-2 text-right tabular-nums text-green-700">{eur(x.entradas)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums text-red-700">{eur(x.salidas)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{eur(x.banco)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{eur(x.conta)}</td>
+                      <td className={`px-3 py-2 text-right tabular-nums font-semibold ${ok ? 'text-green-700' : 'text-amber-800'}`}>{ok ? '✓' : eur(x.diferencia)}</td>
+                      <td className="px-3 py-2 text-xs">
+                        {ok ? <span className="text-green-700">Cuadra</span> : (
+                          <div className="flex flex-wrap gap-1">
+                            {Math.abs(x.sinAsiento) >= 0.01 && chip('bg-amber-50 text-amber-800 border-amber-200', `${eur(x.sinAsiento)} sin asiento${x.nSinAsiento ? ` (${x.nSinAsiento} de este mes)` : ''}`)}
+                            {Math.abs(x.desfase) >= 0.01 && chip('bg-neutral-50 text-neutral-700 border-neutral-200', `${eur(x.desfase)} con la fecha en otro mes (se arregla solo)`)}
+                            {Math.abs(x.porLlegar) >= 0.01 && chip('bg-neutral-50 text-neutral-700 border-neutral-200', `${eur(x.porLlegar)} aún no llegan al banco`)}
+                            {Math.abs(x.resto) >= 0.01 && chip('bg-red-50 text-red-700 border-red-200', `⚠️ ${eur(x.resto)} a revisar${Math.abs(x.cambio) >= 0.01 ? ` (${x.cambio > 0 ? '+' : ''}${eur(x.cambio)} este mes)` : ''}`)}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <p className="text-xs text-neutral-500">💡 Saldo de cada cuenta al cierre del mes. «Con la fecha en otro mes»: el asiento lleva la fecha de la factura y el banco la del pago, y se compensa al mes siguiente. «A revisar» es lo que de verdad descuadra; el mes en que cambia es donde apareció el error (pestaña Revisar).</p>
+        </div>
+      );
+    };
+
+    // ---- pestaña: todos ----
+    const verTodos = () => {
+      const lista = pb.filas.filter(f => pasaFiltro(f) && (!cbFiltro.estado || f.estado === cbFiltro.estado)).reverse();
+      const vista = lista.slice(0, 300);
+      return (
+        <>
+          {barraFiltros(true)}
+          {!vista.length ? <p className="p-6 text-center text-sm text-neutral-500">Ningún movimiento con estos filtros.</p> : (
+            <div className="divide-y">
+              {vista.map(f => {
+                const [ico, etq, cls] = ESTADO[f.estado] || ESTADO.proponer;
+                const imp = Number(f.mov.importe);
+                return (
+                  <div key={f.mov.id} className="px-4 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 hover:bg-neutral-50">
+                    <span className="hidden sm:block w-16 shrink-0 text-xs text-neutral-500 tabular-nums">{fcorta(f.mov.fecha)}</span>
+                    <div className="flex-1 min-w-[11rem] sm:min-w-[12rem]">
+                      <p className="text-sm font-medium truncate" title={f.mov.concepto}>{conceptoMovCorto(f.mov)}{detalleConcepto(f.mov) && <span className="font-normal text-neutral-500"> · {detalleConcepto(f.mov)}</span>}</p>
+                      <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                        <span className="sm:hidden text-[11px] text-neutral-500 tabular-nums">{fcorta(f.mov.fecha)}</span>
+                        <span className={`text-[11px] px-1.5 py-0.5 rounded-md border whitespace-nowrap ${cls}`}>{ico} {etq}</span>
+                        {badgeTipo(f.tipo)}
+                        <span className="text-[12px] text-neutral-600">{f.estado === 'proponer' ? f.nota : f.detalle}</span>
+                        {f.duplicado && <span className="text-[11px] font-semibold text-red-700">👯 duplicado</span>}
+                      </div>
+                    </div>
+                    <span className={`w-24 text-right tabular-nums whitespace-nowrap font-semibold text-sm ${imp < 0 ? 'text-red-700' : 'text-green-700'}`}>{eur(imp)}</span>
+                    {f.ban ? <button onClick={() => deshacerAsientoBanco(`BAN-${f.mov.id}`)} className={btn} title="Borrar este asiento: el movimiento vuelve a «Por contabilizar»">↩️ Deshacer</button> : <span className="w-[4.5rem] hidden md:block" />}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {lista.length > vista.length && <p className="px-4 py-2 text-xs text-neutral-500 border-t">Se ven los {vista.length} más recientes de {lista.length}: usa los filtros para ver el resto.</p>}
+        </>
+      );
+    };
+
     return (
       <Card className="overflow-hidden" data-rf-no>
         <div className="p-4 border-b flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h3 className="font-bold">📒 Contabilizar el banco</h3>
-            <p className={`text-sm ${todoHecho ? 'text-green-700' : 'text-amber-700'}`}>
-              {todoHecho ? '✓ Todos los movimientos del BBVA están en la contabilidad.' : `${pendientes.length} movimiento(s) sin asiento${pb.aportacionesSinAsiento.length ? ` · ${pb.aportacionesSinAsiento.length} aportación(es) de socios sin asiento` : ''}${reg ? ' · falta ajustar el saldo inicial' : ''}`}
-            </p>
-            {!todoHecho && <p className="text-sm text-neutral-800 mt-1">{pb.revisar.length || pb.gastosSinMovimiento.length
-              ? <>Pasos: 1) arregla los asientos marcados en rojo y los gastos que no salen en el banco, 2) contabiliza lo propuesto. Así la 572 cuadrará con el BBVA ({eur(tesoreria.saldoHoy)}).</>
-              : <>Si contabilizas todo, la cuenta 572 quedará en <strong>{eur(quedaria)}</strong> (BBVA: {eur(tesoreria.saldoHoy)}).</>}{pendientes.some(f => f.faltaGasto) ? ' Los pagos sin gasto (🧾) mejor regístralos con su factura para deducir el IVA.' : ''}</p>}
+          <div className="min-w-0">
+            <h3 className="font-bold text-lg">📒 Contabilizar el banco</h3>
+            <p className="text-sm text-neutral-600">Conciliación bancaria BBVA ↔ cuenta 572: cada movimiento, una sola vez en la contabilidad y con su documento.</p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="secondary" onClick={() => setContaVerTodo(v => !v)}>{contaVerTodo ? 'Ver solo pendientes' : 'Ver todos'}</Button>
+            <Button size="sm" variant="secondary" onClick={() => setCbReglasAbiertas(v => !v)}>📌 Reglas{bancoReglas.length ? ` (${bancoReglas.length})` : ''}</Button>
+            <Button size="sm" variant="secondary" onClick={exportarConciliacionBanco}>⬇ Excel para la asesoría</Button>
             {(automaticas.length > 0 || pb.aportacionesSinAsiento.length > 0 || regAhora) && (
               <Button size="sm" disabled={contaTrabajando} onClick={() => contabilizarBanco({ filas: automaticas, aportaciones: pb.aportacionesSinAsiento, regularizar: regAhora ? { ...regAhora, cuenta: cuentaReg } : null })}>
                 {contaTrabajando ? 'Contabilizando…' : `Contabilizar lo propuesto (${automaticas.length + pb.aportacionesSinAsiento.length + (regAhora ? 1 : 0)})`}
@@ -30814,86 +31350,45 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
             )}
           </div>
         </div>
-        {pb.revisar.length > 0 && (() => {
-          const seguros = pb.revisar.filter(x => x.tipo !== 'cobro_sin_ingreso');
-          const cobros = pb.revisar.filter(x => x.tipo === 'cobro_sin_ingreso');
-          return (
-            <div className="p-4 border-b bg-red-50/60">
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
-                <p className="text-sm font-semibold text-red-800">🔧 Arregla primero {pb.revisar.length} asiento(s) de la 572 que no corresponden al banco ({formatCurrency(pb.revisar.reduce((t, x) => t + x.importe, 0))})</p>
-                {seguros.length > 0 && <Button size="sm" disabled={contaTrabajando} onClick={() => arreglarAsientosBanco(seguros)}>Arreglar {seguros.length} asiento(s)</Button>}
-              </div>
-              <p className="text-sm text-red-800 mb-2">⚠️ Asientos de gastos que se borraron o se cambiaron después (importe o forma de pago): se borran o se rehacen con el gasto actual. Hazlo antes de contabilizar el resto, que el ajuste del saldo inicial depende de ellos.</p>
-              <div className="space-y-0.5 max-h-56 overflow-y-auto">
-                {seguros.map(x => <p key={x.asiento.id} className="text-xs text-neutral-700">{x.tipo === 'gasto_borrado' ? '🗑️' : '🔁'} {formatDate(x.asiento.fecha)} · {x.texto}</p>)}
-              </div>
-              {cobros.map(x => (
-                <div key={x.asiento.id} className="mt-2 flex flex-wrap items-center gap-2 text-sm">
-                  <span className="flex-1 min-w-[12rem] text-red-800">💶 {x.texto}: ¿se cobró de verdad?</span>
-                  <button onClick={() => arreglarCobroSinIngreso(x, 'pendiente')} className="px-2 py-1 rounded-lg border bg-white text-xs font-semibold hover:bg-neutral-50">No se ha cobrado</button>
-                  <button onClick={() => arreglarCobroSinIngreso(x, 'caja')} className="px-2 py-1 rounded-lg border bg-white text-xs font-semibold hover:bg-neutral-50">Fue en efectivo (caja)</button>
-                </div>
-              ))}
-            </div>
-          );
-        })()}
-        {pb.gastosSinMovimiento.length > 0 && (
-          <div className="p-4 border-b">
-            <p className="text-sm font-semibold text-amber-800">⚠️ {pb.gastosSinMovimiento.length} gasto(s) apuntados como pagados por banco que no aparecen en el BBVA ({eur(pb.gastosSinMovimiento.reduce((t, g) => t + Number(g.importe || 0), 0))})</p>
-            <p className="text-xs text-amber-800 mb-2">Si se pagaron con la tarjeta de crédito, pásalos a tarjeta. Si aún no están pagados, edítalos y quita «pagado». Si los pagó un socio, cambia la forma de pago a ese socio.</p>
-            <div className="space-y-1">
-              {pb.gastosSinMovimiento.map(g => (
-                <div key={g.id} className="flex flex-wrap items-center gap-2 text-sm">
-                  <span className="w-24 whitespace-nowrap text-neutral-500">{formatDate(g.fecha)}</span>
-                  <span className="flex-1 min-w-[8rem] truncate">{g.concepto || g.proveedor || `Gasto ${g.id}`}</span>
-                  <span className="tabular-nums font-semibold">{eur(g.importe)}</span>
-                  <button onClick={() => pasarGastoATarjeta(g)} className="px-2 py-1 rounded-lg border text-xs font-semibold hover:bg-neutral-50">💳 Fue con tarjeta</button>
-                  <button onClick={() => { setEditingItem(g); setShowModal('gasto'); }} className="px-2 py-1 rounded-lg border text-xs hover:bg-neutral-50">Editar</button>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-        {pb.aportacionesSinAsiento.length > 0 && (
-          <div className="px-4 py-2 border-b bg-sky-50 text-sm">🤝 <strong>{pb.aportacionesSinAsiento.length} aportación(es) de socios</strong> apuntadas en Socios sin asiento ({eur(efectoApo)}): se contabilizan como 572 (banco) / 551 (cuenta con el socio).</div>
-        )}
-        {reg && (
-          <div className="px-4 py-2 border-b bg-amber-50 text-sm flex flex-wrap items-center gap-2">
-            <span>🏁 <strong>Saldo inicial:</strong> el {formatDate(reg.fecha)} el BBVA tenía {eur(reg.saldoBanco)} y la contabilidad (con las aportaciones) {eur(reg.saldoContable)}. Ajuste de <strong>{eur(reg.diferencia)}</strong> contra</span>
-            <select value={cuentaReg} onChange={e => setContaCuentas(c => ({ ...c, INICIO: e.target.value }))} className="border rounded-lg px-2 py-1 text-xs bg-white">
-              {['555', '551', '5201', '100'].map(c => <option key={c} value={c}>{c} · {PLAN_CUENTAS[c]?.nombre || CONTRAPARTIDAS_BANCO[c]}</option>)}
-            </select>
-            <span className="text-xs text-neutral-500">(lo que pasó en la cuenta antes del primer extracto: si no sabes qué es, déjalo en la 555 y revisadlo con la asesoría)</span>
-            {hayArreglos && <span className="text-sm text-amber-800">⏳ Se hará cuando arregles los asientos de arriba (el importe cambiará).</span>}
-          </div>
-        )}
-        {filasVer.length > 0 && (
-          <div className="divide-y">
-            {filasVer.map(f => {
-              const [ico, etq, color] = ESTADO[f.estado] || ESTADO.proponer;
-              const cuenta = cuentaElegidaBanco(f);
+        <div className="p-4 border-b bg-neutral-50 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2">
+          {kpi('Conciliado', `${pct.toLocaleString('es-ES')} %`, <><div className="h-1.5 rounded-full bg-neutral-200 my-1 overflow-hidden"><div className={`h-full ${pct >= 100 ? 'bg-green-500' : 'bg-orange-500'}`} style={{ width: `${Math.min(100, pct)}%` }} /></div>{hechos} de {total} movimientos con asiento</>, '', null)}
+          {kpi('Por contabilizar', pendientes.length, pendientes.length ? `+${eur(entra)} · −${eur(sale)}` : 'Nada pendiente', pendientes.length ? 'border-amber-300' : 'border-green-300', () => setCbTab('pendientes'))}
+          {kpi('A revisar', nRevisar, nRevisar ? 'Apuntes que descuadran la 572' : 'Nada que corregir', nRevisar ? 'border-red-300 bg-red-50' : 'border-green-300', () => setCbTab('revisar'))}
+          {kpi('BBVA ↔ 572', c?.cuadra ? '✓ Cuadra' : eur(c?.diferencia), !c ? '—' : c.cuadra ? `Los dos en ${eur(c.saldoBanco)}` : [Math.abs(c.sinAsiento) >= 0.01 && `${eur(c.sinAsiento)} por contabilizar`, Math.abs(c.diferencia - c.sinAsiento) >= 0.01 && `${eur(Math.round((c.diferencia - c.sinAsiento) * 100) / 100)} en apuntes por revisar`].filter(Boolean).join(' · '), c?.cuadra ? 'border-green-300' : 'border-amber-300', () => setCbTab('mensual'))}
+          {kpi('Tarjeta (5201)', tarjeta > 0.01 ? `⚠️ ${eur(tarjeta)}` : eur(-tarjeta), tarjeta > 0.01 ? 'Pagado a la tarjeta sin compras apuntadas: faltan gastos con tarjeta' : 'Deuda de la tarjeta según la contabilidad', tarjeta > 0.01 ? 'border-amber-300' : '', null)}
+          {kpi('Sin factura', eur(sinFacturaTotal), `${pb.sinFactura.length} pago${pb.sinFactura.length === 1 ? '' : 's'} sin IVA deducible${pendSinFactura.length ? ` · ${pendSinFactura.length} por registrar` : ''}`, pb.sinFactura.length || pendSinFactura.length ? 'border-amber-300' : 'border-green-300', () => setCbTab('sinfactura'))}
+        </div>
+        {cbReglasAbiertas && (
+          <div className="p-4 border-b bg-violet-50 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2"><p className="text-sm font-bold">📌 Reglas recordadas</p><button onClick={() => setCbReglasAbiertas(false)} className="text-xs text-neutral-500 hover:text-neutral-800">Cerrar</button></div>
+            <p className="text-sm text-neutral-700">Se aplican a los movimientos que no tienen documento (gasto, cobro o aportación) y llevan en el concepto todas las palabras de la regla. Para crear una, elige la cuenta en un movimiento y pulsa 📌.</p>
+            {!bancoReglas.length ? <p className="text-sm text-neutral-500">Aún no hay reglas.</p> : bancoReglas.map(r => {
+              const n = pendientes.filter(f => f.regla && f.regla === (r.id || r.texto)).length;
               return (
-                <div key={f.mov.id} className="px-4 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
-                  <div className="flex-1 min-w-[12rem]">
-                    <p className="text-sm font-medium"><span className="text-neutral-500 font-normal mr-2 whitespace-nowrap">{formatDate(f.mov.fecha)}</span>{conceptoMovCorto(f.mov)}</p>
-                    <p className={`text-[12px] ${color}`}>{ico} {f.estado === 'proponer' ? (f.nota || etq) : (f.detalle || etq)}{f.socio && f.estado === 'proponer' ? ` (${ALIAS_SOCIO[f.socio]})` : ''}</p>
-                  </div>
-                  <span className={`tabular-nums whitespace-nowrap font-semibold text-sm ${Number(f.mov.importe) < 0 ? 'text-red-700' : 'text-green-700'}`}>{eur(f.mov.importe)}</span>
-                  {f.estado === 'proponer' && (
-                    <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
-                      <select value={cuenta} onChange={e => setContaCuentas(c => ({ ...c, [f.mov.id]: e.target.value }))} className="border rounded-lg px-2 py-1 text-xs bg-white flex-1 sm:flex-none sm:w-60 min-w-0">
-                        {opciones(cuenta).map(c => <option key={c} value={c}>{c} · {CONTRAPARTIDAS_BANCO[c] || PLAN_CUENTAS[c]?.nombre || ''}</option>)}
-                      </select>
-                      {f.faltaGasto && <button onClick={() => registrarGastoDesdeMovimiento(f.mov)} className="px-2 py-1 rounded-lg border text-xs font-semibold hover:bg-neutral-50 whitespace-nowrap">🧾 Registrar gasto</button>}
-                      <button disabled={contaTrabajando} onClick={() => contabilizarBanco({ filas: [f] })} className="px-2 py-1 rounded-lg bg-orange-500 text-white text-xs font-semibold hover:bg-orange-600 whitespace-nowrap">Contabilizar</button>
-                    </div>
-                  )}
-                  {f.estado === 'asiento' && /BAN-/.test(f.detalle || '') && <button onClick={() => deshacerAsientoBanco(`BAN-${f.mov.id}`)} className="px-2 py-1 rounded-lg border text-xs hover:bg-neutral-50" title="Borrar este asiento">↩️</button>}
+                <div key={r.id || r.texto} className="flex flex-wrap items-center gap-2 text-sm bg-white rounded-lg border px-3 py-2">
+                  <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-neutral-100">{r.texto}</span>
+                  <span className="text-xs text-neutral-500">{Number(r.signo) > 0 ? 'ingresos' : Number(r.signo) < 0 ? 'cargos' : 'todos'}</span>
+                  <span>→ <strong>{r.cuenta}</strong> {nombreCuentaBanco(r.cuenta)}</span>
+                  {n > 0 && <span className="text-xs font-semibold text-violet-700">{n} pendiente{n === 1 ? '' : 's'}</span>}
+                  <span className="text-xs text-neutral-400 ml-auto">{r.por || ''}{r.creada ? ` · ${formatDate(r.creada)}` : ''}</span>
+                  <button onClick={() => borrarReglaBanco(r)} className="text-xs text-red-600 hover:text-red-800">Borrar</button>
                 </div>
               );
             })}
           </div>
         )}
+        <div className="px-2 sm:px-4 border-b flex gap-1 overflow-x-auto">
+          {TABS.map(([k, l, n]) => (
+            <button key={k} onClick={() => setCbTab(k)} className={`px-3 py-2.5 text-sm font-semibold whitespace-nowrap border-b-2 -mb-px ${cbTab === k ? 'border-orange-500 text-neutral-900' : 'border-transparent text-neutral-500 hover:text-neutral-800'}`}>
+              {l}{n !== null && <span className={`ml-1.5 px-1.5 py-0.5 rounded-full text-[11px] ${k === 'revisar' && n ? 'bg-red-500 text-white' : k === 'pendientes' && n ? 'bg-amber-500 text-white' : k === 'sinfactura' && n ? 'bg-amber-100 text-amber-800' : 'bg-neutral-100 text-neutral-600'}`}>{n}</span>}
+            </button>
+          ))}
+        </div>
+        {cbTab === 'pendientes' && verPendientes()}
+        {cbTab === 'revisar' && verRevisar()}
+        {cbTab === 'sinfactura' && verSinFactura()}
+        {cbTab === 'mensual' && verMensual()}
+        {cbTab === 'todos' && verTodos()}
       </Card>
     );
   };
@@ -30906,7 +31401,10 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
     const eur = (n) => (n === null || n === undefined || isNaN(n) ? '—' : formatCurrency(n));
     const fcorta = (f) => new Date(`${f}T12:00:00`).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
     if (!movimientosBanco.length) return (
-      <Card className="p-8 text-center space-y-2"><p className="text-4xl">💰</p><p className="font-bold text-lg">Aún no hay movimientos del banco</p><p className="text-sm text-neutral-600">Conecta el BBVA o sube un extracto en Facturación → 🏦 Banco y cobros.</p><Button className="mx-auto" onClick={() => setActiveSection('facturacion')}>Ir a Banco y cobros</Button></Card>
+      <div className="space-y-4">
+        {renderBarraBanco()}{/* V137 */}
+        <Card className="p-8 text-center space-y-2"><p className="text-4xl">💰</p><p className="font-bold text-lg">Aún no hay movimientos del banco</p><p className="text-sm text-neutral-600">Conecta el BBVA o sube un extracto con los botones de arriba (o en Facturación → 🏦 Banco y cobros).</p></Card>
+      </div>
     );
     const H = tesoHorizonte;
     const desde = new Date(Date.parse(t.hoy) - 90 * 86400000).toISOString().slice(0, 10);
@@ -30935,10 +31433,12 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
           </div>
         </div>
 
+        {renderBarraBanco()}{/* V137 */}
+
         {(t.bancoDias > 3 || t.saldos.avisos.length > 0 || minH.saldo < t.umbral) && (
           <Card className="p-4 border-2 border-red-300 bg-red-50 space-y-1 text-sm">
             {minH.saldo < t.umbral && <p>⛔ <strong>En los próximos {H} días el saldo baja a {eur(minH.saldo)}</strong> el {fcorta(minH.fecha)}{t.umbral ? ` (tu mínimo es ${eur(t.umbral)})` : ''}. Hará falta cobrar antes, retrasar pagos o una aportación.</p>}
-            {t.bancoDias > 3 && <p>⚠️ El último movimiento del banco es de hace {t.bancoDias} días: el saldo puede no estar al día (conecta el BBVA o sube el extracto).</p>}
+            {t.bancoDias > 3 && <p>⚠️ El último movimiento del banco es de hace {t.bancoDias} días: el saldo puede no estar al día (sincroniza o sube el extracto en la barra del banco).</p>}
             {t.saldos.avisos.map(a => <p key={a.fecha}>⚠️ El {formatDate(a.fecha)} el saldo del banco ({eur(a.banco)}) no cuadra con los movimientos cargados ({eur(a.esperado)}): falta algún movimiento de esos días.</p>)}
           </Card>
         )}
@@ -31013,12 +31513,12 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
                 <div><p className="text-xs text-neutral-500">Cuenta 572</p><p className="font-bold">{eur(t.contable572)}</p></div>
                 <div><p className="text-xs text-neutral-500">Diferencia</p><p className={`font-bold ${Math.abs(diferencia) > 1 ? 'text-red-600' : 'text-green-700'}`}>{Math.abs(diferencia) > 1 ? eur(diferencia) : '✓ cuadra'}</p></div>
               </div>
-              {Math.abs(diferencia) > 1 && <p className="text-sm text-amber-700 mt-2">⚠️ Faltan asientos de movimientos del banco: contabilízalos abajo en «📒 Contabilizar el banco».</p>}{/* V108 */}
+              {Math.abs(diferencia) > 1 && <p className="text-sm text-amber-700 mt-2">⚠️ No cuadran: {planBanco.pendientes.length ? `${planBanco.pendientes.length} movimiento(s) sin asiento` : 'hay apuntes que revisar'}. <button className="underline font-semibold" onClick={() => { setCbTab(planBanco.pendientes.length ? 'pendientes' : 'mensual'); document.getElementById('rf-contabilizar-banco')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }}>Ver por qué</button></p>}{/* V108 · V137 */}
             </Card>
           </div>
         </div>
 
-        {renderContabilizarBanco()}{/* V108 */}
+        <div id="rf-contabilizar-banco" className="scroll-mt-4">{renderContabilizarBanco()}</div>{/* V108 · V137 */}
 
         <Card className="overflow-hidden">
           <div className="p-4 border-b"><h3 className="font-bold">En qué entra y en qué se va el dinero</h3><p className="text-xs text-neutral-500">Movimientos del BBVA agrupados por tipo, por mes.</p></div>

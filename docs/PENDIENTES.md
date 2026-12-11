@@ -72,12 +72,12 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 
 - **La caja está al límite**: saldo ~400 € el 5-nov y, sin nuevas aportaciones, la previsión a 30–60 días sale negativa. El negocio se sostiene con aportaciones de socios (~887 €/mes de media) y la tarjeta de crédito.
 - **Recibo de luz de Iberdrola (191,26 €) devuelto** el 3-nov por falta de saldo: hay que pagarlo.
-- **La cuenta 572 no cuadra con el BBVA** (−5.164 € frente a 369,62 € el 6-nov). V108: Tesorería → 📒 Contabilizar el banco, en este orden:
-  1. «Arreglar 23 asientos» (gastos borrados o cambiados) y decidir los dos cobros sin ingreso (F-2026-0001, F-2026-0005);
-  2. revisar los 11 gastos «pagados por banco» que no salen en el BBVA (Anthropic, wifi, estantería… ¿con tarjeta?; alquiler de noviembre ¿pagado?);
-  3. registrar con su factura los cargos sin gasto (Envases 370,18 €, Bellbro luz 114,27 y 123,63 €, Organik 72 €, Amazon 21,51 €, Iberdrola 39,51 €, Google Cloud 12 €, adeudo «Ayuda T Soluciones» 217,74 €);
-  4. «Contabilizar lo propuesto» (tarjeta, aportaciones, comisiones, impuesto del 20-oct —comprobar si es el 303 o el 115—, tickets del TPV y el ajuste del saldo inicial en la 555, a revisar con la asesoría).
-- **Tarjeta de crédito (5201)**: tras contabilizar, su saldo deudor serán las compras con tarjeta que no tienen gasto registrado: pedir el extracto de la tarjeta y registrarlas.
+- **La cuenta 572 no cuadra con el BBVA** (11-dic: BBVA 2.255,00 €, 572 1.344,59 €). V137: la diferencia (910,41 €) queda explicada al céntimo en Tesorería → 📒 Contabilizar el banco → Conciliación mensual. Para cuadrarla:
+  1. **Por contabilizar** (3): traspaso a la tarjeta del 10-dic (−100 € → 5201), devolución de la fianza del local del 11-dic (+700 € → 260; ⚠️ la fianza que se entregó no está contabilizada: si la pagó un socio, apuntarla contra la 551) y Finetwork del 4-dic (−25,99 €: registrar su factura).
+  2. **Revisar**: borrar los asientos de los gastos borrados 210 y 211 (A499, A500); A458 (BAN-127) duplica el abono de Envases del 11-nov (49,55 €, gasto 188); F-2026-0021 se cobró 0,60 € de más; el pago a Hacienda del 20-oct (324,87 € = 111 + 115 del 3T) está en la 4750 y va en la 4751; gasto 177 «Asesoría Plus noviembre» (217,74 €, «banco») no está en el BBVA: ¿tarjeta?
+  3. **Finetwork**: el gasto 147 «Finetwork Mayo» (15,72 €, 1-may) parece la misma factura que el 195 (15,72 €, cargo del 4-jun): si sobra, borrarlo y desaparece el ajuste del saldo inicial (15,72 €). El 148 «wifi tel junio» (27,76 €) está como pagado con tarjeta, pero el BBVA lo cobró por domiciliación el 7-jul, y ese cargo está contabilizado además como pago sin factura (A461). Hasta agosto Finetwork se cobraba en el BBVA; desde septiembre, con la tarjeta.
+- **Tarjeta de crédito (5201)**: saldo deudor de 1.104,25 € = se ha pagado a la tarjeta más de lo que hay apuntado en gastos con tarjeta: pedir el extracto de la tarjeta y registrar las compras que faltan.
+- **Pagos contabilizados sin factura** (72,14 €, IVA no deducido): Bizum de devolución del 19-may (15 €), Finetwork del 7-jul (27,76 €), luz de Bellbro del 15-jul (29,38 €). Pestaña «Sin factura» → «Registrar con factura».
 - Remesas del TPV de 4–18 € sin factura: ¿ventas de mostrador / muestras? Se proponen como ticket (701 + IVA 4 %).
 - Revisar los pagos fijos detectados (Envases y Organik son compras, no cuotas fijas) y desmarcar los que no sean fijos.
 
