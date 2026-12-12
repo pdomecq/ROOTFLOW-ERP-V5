@@ -5,12 +5,18 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 ## 0. 🔴 Contabilidad e impuestos (V125)
 
 - **IVA mensual desde enero (REDEME)** — pasos en `docs/SII.md`: Nico presenta el **036**, Peri pone el certificado en Vercel (✅ SQL V127 ejecutado el 10-dic), y se prueba el SII en el entorno de pruebas en diciembre. El administrador tiene que presentar el **modelo 036** pidiendo el alta en el Registro de Devolución Mensual **antes del 30 de noviembre** para que valga desde el 1-ene-2027. Obliga a llevar el **SII** (libros de IVA enviados a la AEAT en 4 días): decidir con la gestoría quién lo envía. Con el alta, poner en Contabilidad → Impuestos «IVA mensual desde 2027-01».
-- **Capital social**: no hay cuenta 100 en la contabilidad. Apuntar el asiento de constitución (importe de la escritura).
 - **Patrimonio neto negativo** (~−7.000 € a nov-2026): decidir con la gestoría si las aportaciones de los socios (551, ~14.400 €) pasan a la 118 (aportaciones a fondos propios) para no estar en causa de disolución.
-- **NIF**: ✅ (V126) proveedores rellenados desde sus facturas salvo AliExpress. Faltan los clientes **Tequendama** y **Albahaca Ecotienda** (tienen factura): pedírselo y rellenarlo en Clientes. La factura de MBlanco (honorarios) lleva mal nuestro CIF y la de IKEA (marzo) está a nombre de Nico, no de la sociedad: pedir que las rehagan para poder deducir el IVA.
+- **NIF**: ✅ (V126) proveedores rellenados desde sus facturas salvo AliExpress. Faltan los clientes **Tequendama** y **Albahaca Ecotienda** (tienen factura): pedírselo y rellenarlo en Clientes (el email de Albahaca ya está en su ficha, V138). La factura de MBlanco (honorarios) lleva mal nuestro CIF y la de IKEA (marzo) está a nombre de Nico, no de la sociedad: pedir que las rehagan para poder deducir el IVA.
 - **Proveedores de la UE** (MP Seeds en Polonia, Anthropic en Irlanda): darse de alta en el ROI (NIF-IVA intracomunitario), pedir facturas sin IVA y autoliquidar (303 casillas 10-13 y 36-37 + modelo 349). Hoy su IVA está como deducible y no lo es.
 - **22 gastos con IVA sin factura adjunta** (240 € de IVA): adjuntarlas o no deducir ese IVA.
 - Marcar en Impuestos los 303 / 111 / 115 ya presentados (1T-3T 2026) con su NRC.
+- **Lo que queda tras alinear la contabilidad con la asesoría (V138, 12-dic)**:
+  - **FYMALSA 38,43 €** (gasto 110, factura 202600637): se pagó al contado y no se sabe qué socio la pagó. Cuando se sepa, poner su forma de pago (`socio_…`) y borrar el asiento `CAJA-GAS-110` (deja la cuenta 555 a 0).
+  - **Green Ice**: reclamar los 215,50 € de las 25 luminarias pagadas el 21-may y no entregadas (cuenta 239).
+  - **Bellbro**: pedir la factura rectificativa de la 000024 (devolvió 137,51 €, apuntado en la 410) y cobrar los 138,46 € de fianza que faltan (260).
+  - **Ayuda T**: faltan las facturas de los pagos a cuenta (410): 36,30 € (16-jun, tarjeta), 217,74 € (2-oct, tarjeta) y 253,68 € (resto de la transferencia del 11-dic: diciembre y recargo).
+  - **ALHAM VENTURE** (60,50 €, tarjeta, 23-jun): no se sabe qué es; está en la 629 sin IVA.
+  - **TPV**: el recibo 7 (62,40 €, 22-oct) puede estar contado dos veces en el libro de facturas expedidas: revisarlo.
 
 ## 0b. 🟠 Supabase: plan y copias de seguridad (aviso «Disk IO Budget» del 9-dic)
 
@@ -72,19 +78,15 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 
 - **La caja está al límite**: saldo ~400 € el 5-nov y, sin nuevas aportaciones, la previsión a 30–60 días sale negativa. El negocio se sostiene con aportaciones de socios (~887 €/mes de media) y la tarjeta de crédito.
 - **Recibo de luz de Iberdrola (191,26 €) devuelto** el 3-nov por falta de saldo: hay que pagarlo.
-- **La cuenta 572 no cuadra con el BBVA** (11-dic: BBVA 2.255,00 €, 572 1.344,59 €). V137: la diferencia (910,41 €) queda explicada al céntimo en Tesorería → 📒 Contabilizar el banco → Conciliación mensual. Para cuadrarla:
-  1. **Por contabilizar** (3): traspaso a la tarjeta del 10-dic (−100 € → 5201), devolución de la fianza del local del 11-dic (+700 € → 260; ⚠️ la fianza que se entregó no está contabilizada: si la pagó un socio, apuntarla contra la 551) y Finetwork del 4-dic (−25,99 €: registrar su factura).
-  2. **Revisar**: borrar los asientos de los gastos borrados 210 y 211 (A499, A500); A458 (BAN-127) duplica el abono de Envases del 11-nov (49,55 €, gasto 188); F-2026-0021 se cobró 0,60 € de más; el pago a Hacienda del 20-oct (324,87 € = 111 + 115 del 3T) está en la 4750 y va en la 4751; gasto 177 «Asesoría Plus noviembre» (217,74 €, «banco») no está en el BBVA: ¿tarjeta?
-  3. **Finetwork**: el gasto 147 «Finetwork Mayo» (15,72 €, 1-may) parece la misma factura que el 195 (15,72 €, cargo del 4-jun): si sobra, borrarlo y desaparece el ajuste del saldo inicial (15,72 €). El 148 «wifi tel junio» (27,76 €) está como pagado con tarjeta, pero el BBVA lo cobró por domiciliación el 7-jul, y ese cargo está contabilizado además como pago sin factura (A461). Hasta agosto Finetwork se cobraba en el BBVA; desde septiembre, con la tarjeta.
-- **Tarjeta de crédito (5201)**: saldo deudor de 1.104,25 € = se ha pagado a la tarjeta más de lo que hay apuntado en gastos con tarjeta: pedir el extracto de la tarjeta y registrar las compras que faltan.
-- **Pagos contabilizados sin factura** (72,14 €, IVA no deducido): Bizum de devolución del 19-may (15 €), Finetwork del 7-jul (27,76 €), luz de Bellbro del 15-jul (29,38 €). Pestaña «Sin factura» → «Registrar con factura».
+- ✅ (V138, 12-dic) **La 572 cuadra con el BBVA** al céntimo salvo un cargo de Amazon de 8,65 € (gasto 214) que el banco aún no ha pasado, y **la tarjeta (5201) cuadra con su extracto**. Lo que quedó abierto está en el punto 0.
+- **Pago a Bellbro del 15-jul (29,38 €, luz)** contabilizado sin factura (628, IVA no deducido): si llega la factura, pestaña «Sin factura» → «Registrar con factura».
 - Remesas del TPV de 4–18 € sin factura: ¿ventas de mostrador / muestras? Se proponen como ticket (701 + IVA 4 %).
 - Revisar los pagos fijos detectados (Envases y Organik son compras, no cuotas fijas) y desmarcar los que no sean fijos.
 
 ## 4e. 🟠 Gastos (auditoría V112)
 
 - ✅ Duplicados borrados en la V113 (173, 185 y 165).
-- Gastos → «Rehacer asientos»: 7 asientos antiguos están a 0 € (notaría 72–76 y compras 88, 89, 91 de socios) y los de tarjeta anteriores a la V108 van contra la 572.
+- ✅ (V138) «Rehacer asientos» ya no encuentra ningún asiento de gasto desactualizado (notaría 72–76 con su retención y los de tarjeta contra la 5201).
 - ✅ 119 Brotes Baby Green → mercaderías (600) y 181 Amazon → hongos beneficiosos en sustratos (V113).
 
 ## 5. 🟡 Rentabilidad (V86): mejorar la precisión
