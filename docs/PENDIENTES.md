@@ -22,6 +22,12 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 ## 1. 🟠 Seguridad: lo que queda tras la V104
 
 - ✅ (V104) Las tablas ya solo se leen y modifican con sesión iniciada.
+- **SQL V140** (documentos corporativos privados): ejecutarlo **después** de publicar la V140 en producción; antes, la versión anterior dejaría de abrir los documentos.
+- **`facturas-gastos` sigue siendo público** (V140): ya no se puede listar sin sesión, pero quien tenga el enlace de una factura, extracto o justificante lo descarga sin sesión y el enlace no caduca. Pasarlo a privado como Documentos (V140: guardar la ruta, abrir con `createSignedUrl`) en todos los sitios que lo usan:
+  - las 6 subidas de `App.jsx` (`.from('facturas-gastos')`), que hoy guardan `getPublicUrl`;
+  - los enlaces `<a href>` a `factura_url` / `archivo_url` de gastos, facturas recibidas, extractos, recibos TPV y socios;
+  - las descargas con `fetch` (el zip para la asesoría y los extractos);
+  - `supabase/functions/leer-factura`, que lee la factura con `fetch(url)`: hay que pasarla a `storage.download()` con la service role y desplegarla.
 - En Supabase → Authentication → Sign In / Providers, **desactivar «Allow new users to sign up»**: hoy cualquiera puede crearse una cuenta (el límite al dominio `rootflow.es` solo se comprueba en el navegador) y, con sesión, vería todo.
 - Valorar poner el repositorio de GitHub en **privado**. Si se hace, instalar la Claude GitHub App en el repo para que Claude Code en la web lo siga viendo.
 

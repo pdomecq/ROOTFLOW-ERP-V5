@@ -28,14 +28,14 @@ No hay tests automáticos. Para lógica nueva no trivial (cálculos de importes,
 
 ## Versionado (seguir siempre)
 
-- Cada entrega es una versión **Vnn**. La última es **V139**; la siguiente es **V140**. Apúntala en `docs/HISTORIAL.md`.
-- Marca el código nuevo o cambiado con comentarios `// V140: ...` (igual que el resto del archivo).
-- Si el cambio necesita base de datos, crea `supabase/sql/ROOTFLOW-SQL-V140-<NOMBRE>.sql`:
+- Cada entrega es una versión **Vnn**. La última es **V140**; la siguiente es **V141**. Apúntala en `docs/HISTORIAL.md`.
+- Marca el código nuevo o cambiado con comentarios `// V141: ...` (igual que el resto del archivo).
+- Si el cambio necesita base de datos, crea `supabase/sql/ROOTFLOW-SQL-V141-<NOMBRE>.sql`:
   - idempotente (`ADD COLUMN IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS`, `DROP POLICY IF EXISTS` antes de `CREATE POLICY`);
   - tabla nueva = columna `created_at TIMESTAMPTZ DEFAULT NOW()` (obligatoria: `useRealtime` ordena por ella y sin ella la tabla carga sin ordenar) + RLS activado + política `FOR ALL TO authenticated USING (true) WITH CHECK (true)` (**sin `anon`**, aunque los SQL antiguos lo pusieran: ver PENDIENTES) + añadirla a la publicación `supabase_realtime` (copia el bloque `DO $$ … $$` de `supabase/sql/historico/ROOTFLOW-SQL-V80-COMPRAS-PARTICULARES.sql`);
-  - termina con `NOTIFY pgrst, 'reload schema';` y `SELECT 'V140 OK — …' AS resultado;`.
+  - termina con `NOTIFY pgrst, 'reload schema';` y `SELECT 'V141 OK — …' AS resultado;`.
 - El SQL lo ejecuta Peri en el SQL Editor de Supabase (salvo que tengas una herramienta de Supabase conectada y te lo pida). Díselo siempre al final.
-- Mensaje de commit: `V140: <resumen corto>`.
+- Mensaje de commit: `V141: <resumen corto>`.
 
 ## Arquitectura de `src/App.jsx`
 
@@ -80,7 +80,7 @@ No hay tests automáticos. Para lógica nueva no trivial (cálculos de importes,
 - Columna que puede no existir todavía (SQL sin ejecutar): captura el error `42703` y reintenta sin esa columna avisando con `alert('⚠️ … Ejecuta el SQL Vnn')`. Tabla que falta: código `42P01` → alerta pidiendo el SQL.
 - **IDs de documentos** (albaranes, facturas, presupuestos, lotes, asientos): usa `generarIdSecuencial(tabla, prefijo, padding, campo)` y `insertarConIdUnico(tabla, datos, prefijo, padding)`. Nunca `COUNT + 1` (provocó duplicados de `albaranes_pkey`).
 - Comprueba siempre `error` en cada llamada a Supabase y enséñalo con `alert('❌ …' + error.message)`; no des por guardado lo que no se ha guardado.
-- Archivos: bucket `facturas-gastos` (URL pública con `getPublicUrl`).
+- Archivos: bucket `facturas-gastos` (URL pública con `getPublicUrl`; desde la V140 no se puede listar sin sesión). Los **documentos corporativos** (escrituras, DNI, contratos) van en `documentos-corporativos`, **privado desde la V140**: se abren con `abrirDocumentoCorp(doc)` (enlace firmado de 1 h) y `archivo_url` guarda la ruta dentro del bucket (los antiguos, la URL pública: `rutaDocumentoCorp()` entiende las dos). Nunca `getPublicUrl` ni enlaces guardados a ese bucket. Los certificados electrónicos (.p12/.pfx) no se suben al ERP.
 - Edge Functions del repo: `send-email`, `send-slack`, `siembra-diaria`, `portal-cliente`, `leer-factura`, `banco` (V91), `stripe` (V92), `aviso-cobros` (V106: email interno a Peri cuando vence una factura sin cobrar) (`supabase/functions/`). `leer-factura` (V85) lee facturas de proveedor con la API de Claude (secret `ANTHROPIC_API_KEY`) y las deja en `facturas_recibidas`; el gasto y su asiento los crea siempre el ERP al registrarla. Avisos: `enviarSlack({...})` y `enviarEmail({...})` en `MainApp`.
 
 ## Reglas de negocio y fiscales
