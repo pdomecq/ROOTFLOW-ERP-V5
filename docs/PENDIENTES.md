@@ -5,18 +5,13 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 ## 0. 🔴 Contabilidad e impuestos (V125)
 
 - **IVA mensual desde enero (REDEME)** — pasos en `docs/SII.md`: Nico presenta el **036**, Peri pone el certificado en Vercel (✅ SQL V127 ejecutado el 10-dic), y se prueba el SII en el entorno de pruebas en diciembre. El administrador tiene que presentar el **modelo 036** pidiendo el alta en el Registro de Devolución Mensual **antes del 30 de noviembre** para que valga desde el 1-ene-2027. Obliga a llevar el **SII** (libros de IVA enviados a la AEAT en 4 días): decidir con la gestoría quién lo envía. Con el alta, poner en Contabilidad → Impuestos «IVA mensual desde 2027-01».
-- **Patrimonio neto negativo** (~−7.000 € a nov-2026): decidir con la gestoría si las aportaciones de los socios (551, ~14.400 €) pasan a la 118 (aportaciones a fondos propios) para no estar en causa de disolución.
-- **NIF**: ✅ (V126) proveedores rellenados desde sus facturas salvo AliExpress. Faltan los clientes **Tequendama** y **Albahaca Ecotienda** (tienen factura): pedírselo y rellenarlo en Clientes (el email de Albahaca ya está en su ficha, V138). La factura de MBlanco (honorarios) lleva mal nuestro CIF y la de IKEA (marzo) está a nombre de Nico, no de la sociedad: pedir que las rehagan para poder deducir el IVA.
+- **Patrimonio neto negativo**: decidido en el acta de la junta universal (dic-2026): cada socio pasa 3.850 € de su saldo a la 118 (11.550 €) y se le devuelven 233,33 € de la fianza. **Cuando esté firmada**, registrar en el ERP con la fecha del acta el asiento 551 → 118 (3.850 € por socio) y, al hacer las transferencias, los reembolsos de la fianza como reembolsos a socios (551 / 572).
+- **NIF**: ✅ (V126) proveedores rellenados desde sus facturas salvo AliExpress. Falta el cliente **Tequendama** (tiene factura): pedírselo y rellenarlo en Clientes. Albahaca Ecotienda no lo ha dado: su F-2026-0003 (50,39 €) va al libro como factura simplificada (V139). La factura de MBlanco (Supra, honorarios) lleva mal nuestro CIF y no la van a corregir: se queda como está. La de IKEA (marzo) está a nombre de Nico: su IVA no se deduce.
 - **Proveedores de la UE** (MP Seeds en Polonia, Anthropic en Irlanda): darse de alta en el ROI (NIF-IVA intracomunitario), pedir facturas sin IVA y autoliquidar (303 casillas 10-13 y 36-37 + modelo 349). Hoy su IVA está como deducible y no lo es.
 - **22 gastos con IVA sin factura adjunta** (240 € de IVA): adjuntarlas o no deducir ese IVA.
 - Marcar en Impuestos los 303 / 111 / 115 ya presentados (1T-3T 2026) con su NRC.
-- **Lo que queda tras alinear la contabilidad con la asesoría (V138, 12-dic)**:
-  - **FYMALSA 38,43 €** (gasto 110, factura 202600637): se pagó al contado y no se sabe qué socio la pagó. Cuando se sepa, poner su forma de pago (`socio_…`) y borrar el asiento `CAJA-GAS-110` (deja la cuenta 555 a 0).
-  - **Green Ice**: reclamar los 215,50 € de las 25 luminarias pagadas el 21-may y no entregadas (cuenta 239).
-  - **Bellbro**: pedir la factura rectificativa de la 000024 (devolvió 137,51 €, apuntado en la 410) y cobrar los 138,46 € de fianza que faltan (260).
-  - **Ayuda T**: faltan las facturas de los pagos a cuenta (410): 36,30 € (16-jun, tarjeta), 217,74 € (2-oct, tarjeta) y 253,68 € (resto de la transferencia del 11-dic: diciembre y recargo).
-  - **ALHAM VENTURE** (60,50 €, tarjeta, 23-jun): no se sabe qué es; está en la 629 sin IVA.
-  - **TPV**: el recibo 7 (62,40 €, 22-oct) puede estar contado dos veces en el libro de facturas expedidas: revisarlo.
+- **Lo que queda tras cerrar la contabilidad con la asesoría (V139, 12-dic)**: las facturas de **Ayuda T** de los pagos a cuenta (410, 507,72 €: 36,30 € del 16-jun, 217,74 € del 2-oct y 253,68 € del 11-dic) y la del recargo por recobro de 43,56 € (19-may, hoy gasto sin IVA), pedidas en el correo a Marina con el Excel. Cuando lleguen: gasto 623 + IVA 472 contra la 410. El resto se cerró en la V139 (ver `HISTORIAL.md`); ALHAM VENTURE (60,50 €) se queda en la 629 sin IVA.
+- El **Excel mensual para la asesoría** (`exportarMesParaAsesoria`) lee en la hoja de gastos columnas que no existen (`iva`, `iva_porcentaje`, `cif_proveedor`): el IVA soportado sale a 0 y la base es el total cuando falta `base_imponible`. Rehacer esa hoja con `desgloseGasto(g)` (la V139 solo arregló la hoja TPV).
 
 ## 0b. 🟠 Supabase: plan y copias de seguridad (aviso «Disk IO Budget» del 9-dic)
 
