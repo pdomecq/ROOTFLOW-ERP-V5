@@ -27086,15 +27086,16 @@ ${factura.concepto ? `<div class="concepto"><strong>Concepto:</strong> ${factura
         return {
           'Nº Recibo': r.id || '',
           'Fecha': r.fecha ? new Date(r.fecha).toLocaleDateString('es-ES') : '',
-          'Cliente / Pagador': cli?.nombre || r.nombre_pagador || '',
-          'CIF/NIF': cli?.cif || r.dni_pagador || '',
-          'Método': r.metodo_pago || '',
+          // V139: columnas reales de recibos_tpv (antes leía campos que no existen y salían a 0)
+          'Cliente / Pagador': cli?.nombre || r.cliente_nombre || '',
+          'CIF/NIF': cli?.cif || '',
+          'Método': r.metodo || '',
           'Concepto': r.concepto || '',
           'Base Imponible': parseFloat(r.base_imponible || 0).toFixed(2),
-          'Tipo IVA (%)': parseFloat(r.iva_porcentaje || 4).toFixed(2),
-          'IVA (€)': parseFloat(r.iva || 0).toFixed(2),
-          'Total (€)': parseFloat(r.total || 0).toFixed(2),
-          'Referencia': r.referencia || '',
+          'Tipo IVA (%)': ({ general: 21, reducido: 10, superreducido: 4, exento: 0 }[r.iva_tipo] ?? 4).toFixed(2),
+          'IVA (€)': parseFloat(r.iva_importe || 0).toFixed(2),
+          'Total (€)': parseFloat(r.importe || 0).toFixed(2),
+          'Referencia': r.referencia_tpv || '',
         };
       });
     
@@ -27142,9 +27143,9 @@ ${factura.concepto ? `<div class="concepto"><strong>Concepto:</strong> ${factura
     const totalFacturado = facturasMes.reduce((s, f) => s + (parseFloat(f.total) || 0), 0);
     const totalBaseFact = facturasMes.reduce((s, f) => s + (parseFloat(f.base_imponible || f.subtotal) || 0), 0);
     const totalIvaFact = facturasMes.reduce((s, f) => s + (parseFloat(f.iva) || 0), 0);
-    const totalTpv = tpvMes.reduce((s, r) => s + (parseFloat(r.total) || 0), 0);
+    const totalTpv = tpvMes.reduce((s, r) => s + (parseFloat(r.importe) || 0), 0); // V139: importe / iva_importe (columnas reales)
     const totalBaseTpv = tpvMes.reduce((s, r) => s + (parseFloat(r.base_imponible) || 0), 0);
-    const totalIvaTpv = tpvMes.reduce((s, r) => s + (parseFloat(r.iva) || 0), 0);
+    const totalIvaTpv = tpvMes.reduce((s, r) => s + (parseFloat(r.iva_importe) || 0), 0);
     const totalGastos = gastosMes.reduce((s, g) => s + (parseFloat(g.importe) || 0), 0);
     const totalIvaGastos = gastosMes.reduce((s, g) => s + (parseFloat(g.iva) || 0), 0);
     
@@ -30030,7 +30031,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
       concepto: '',
       cliente_nombre: '',
       importe: 0,
-      iva_tipo: 'reducido',
+      iva_tipo: 'superreducido', // V139: el 4 % es 'superreducido' (con 'reducido' los libros de IVA lo leían al 10 %)
       metodo: 'tarjeta',
       referencia_tpv: '',
       archivo_url: '',
@@ -30041,7 +30042,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
     const [uploading, setUploading] = useState(false);
 
     // Cálculo IVA: el importe TPV es el total con IVA incluido
-    const tasaIva = form.iva_tipo === 'general' ? 0.21 : form.iva_tipo === 'reducido' ? 0.04 : 0;
+    const tasaIva = { general: 0.21, reducido: 0.10, superreducido: 0.04, exento: 0 }[form.iva_tipo] ?? 0.04; // V139: mismas claves que TIPOS_IVA
     const baseImponible = form.importe ? form.importe / (1 + tasaIva) : 0;
     const ivaImporte = form.importe - baseImponible;
 
@@ -30089,7 +30090,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
 
         <div className="grid grid-cols-2 gap-3">
           <Select label="Tipo de IVA" value={form.iva_tipo} onChange={e => setForm({...form, iva_tipo: e.target.value})} options={[
-            { value: 'reducido', label: 'Superreducido 4% (alimentos)' },
+            { value: 'superreducido', label: 'Superreducido 4% (alimentos)' }, // V139: antes value 'reducido'
             { value: 'general', label: 'General 21%' },
             { value: 'exento', label: 'Exento / sin IVA' },
           ]} />
