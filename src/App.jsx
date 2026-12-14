@@ -35,6 +35,38 @@ const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || 'YOUR_SUPABASE_URL';
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || 'YOUR_SUPABASE_ANON_KEY';
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
+// V140: los documentos corporativos (escrituras, DNI, contratos…) están en un bucket PRIVADO: se abren con un
+// enlace firmado que caduca en 1 h (abrirDocumentoCorp), nunca con la URL pública. En documentos_corporativos.archivo_url
+// los antiguos guardan la URL pública y los nuevos solo la ruta dentro del bucket: rutaDocumentoCorp() entiende los dos.
+const BUCKET_DOCS_CORP = 'documentos-corporativos';
+const rutaDocumentoCorp = (docOUrl) => {
+  let u = (typeof docOUrl === 'string' ? docOUrl : docOUrl?.archivo_url) || '';
+  const marca = `/${BUCKET_DOCS_CORP}/`;
+  const i = u.indexOf(marca);
+  if (i >= 0) u = u.slice(i + marca.length);
+  else if (/^[a-z][a-z0-9+.-]*:/i.test(u)) return ''; // enlace de otro sitio: no es un archivo de este bucket
+  u = u.split(/[?#]/)[0].replace(/^\/+/, '');
+  try { u = decodeURIComponent(u); } catch (e) { /* ya venía sin codificar */ }
+  return u;
+};
+const abrirDocumentoCorp = async (doc) => {
+  const ruta = rutaDocumentoCorp(doc);
+  if (!ruta) { alert('⚠️ Este documento no tiene un archivo que se pueda abrir.'); return; }
+  // La ventana se abre ANTES del await para que el navegador no la bloquee
+  const w = window.open('', '_blank');
+  try {
+    if (w) { w.opener = null; w.document.write('<p style="font-family:system-ui,sans-serif;color:#666;padding:24px">Abriendo el documento…</p>'); w.document.close(); }
+  } catch (e) { /* ventana sin acceso: se navega igual */ }
+  const { data, error } = await supabase.storage.from(BUCKET_DOCS_CORP).createSignedUrl(ruta, 3600);
+  if (error || !data?.signedUrl) {
+    if (w) w.close();
+    alert('❌ No se pudo abrir el documento: ' + (error?.message || 'no se generó el enlace'));
+    return;
+  }
+  if (w && !w.closed) w.location.replace(data.signedUrl);
+  else if (!window.open(data.signedUrl, '_blank')) alert('⚠️ El navegador ha bloqueado la ventana: permite las ventanas emergentes de esta web.');
+};
+
 // ==================== HOOK DE PERSISTENCIA DE FORMULARIOS ====================
 // Evita pérdida de datos al cambiar de pestaña del navegador
 const useFormPersistence = (key, initialValue, enabled = true) => {
@@ -735,6 +767,7 @@ const Modal = ({ title, children, onClose, size = "max-w-2xl" }) => (
 
 // V111: consejos de uso del ERP en la pantalla de carga (uno al azar, cambia cada 6 s si tarda)
 const CONSEJOS_ERP = [
+  ['🔒', 'Las escrituras, DNI y contratos de Documentos solo se abren con sesión: el enlace que se abre caduca en 1 hora, así que no sirve para compartirlos.'], // V140
   ['🏦', 'En Tesorería tienes arriba la barra del BBVA para sincronizar o subir el extracto, y en «Contabilizar el banco» la conciliación con la 572 mes a mes, los pagos sin factura y un Excel para la asesoría.'], // V137
   ['📌', 'En «Contabilizar el banco», elige la cuenta de un movimiento y pulsa 📌: el ERP recuerda la regla y los parecidos se proponen solos con esa cuenta.'], // V137
   ['⚡', 'Lo que guardan los demás te aparece solo en unos segundos, sin recargar. Si tenías el ERP en segundo plano, se pone al día al volver a él.'], // V134
@@ -25062,7 +25095,7 @@ Firma repartidor: _________________
                 <Card 
                   key={doc.id}
                   className={`p-4 hover:shadow-lg transition-all cursor-pointer ${doc.importante ? 'border-purple-300 bg-gradient-to-br from-white to-purple-50' : ''} ${vencido ? 'border-red-300' : venciendoSoon ? 'border-amber-300' : ''}`}
-                  onClick={() => doc.archivo_url && window.open(doc.archivo_url, '_blank')}
+                  onClick={() => doc.archivo_url && abrirDocumentoCorp(doc)} // V140: enlace firmado (bucket privado)
                 >
                   <div className="flex items-start gap-3 mb-3">
                     <div className={`p-2.5 rounded-xl ${cat.color} border flex-shrink-0`}>
@@ -25124,8 +25157,8 @@ Firma repartidor: _________________
                     <div className="flex gap-1">
                       <button 
                         onClick={(e) => { 
-                          e.stopPropagation(); 
-                          if (doc.archivo_url) window.open(doc.archivo_url, '_blank'); 
+                          e.stopPropagation();
+                          if (doc.archivo_url) abrirDocumentoCorp(doc); // V140
                         }}
                         className="p-1.5 text-neutral-400 hover:text-blue-600 hover:bg-blue-50 rounded"
                         title="Ver / Descargar"
@@ -25143,14 +25176,14 @@ Firma repartidor: _________________
                         onClick={async (e) => { 
                           e.stopPropagation();
                           if (window.confirm(`¿Eliminar "${doc.titulo}"?\n\nEsto borrará también el archivo del Storage.`)) {
-                            // Borrar de storage si existe
-                            if (doc.archivo_url) {
-                              try {
-                                const path = doc.archivo_url.split('/documentos-corporativos/')[1]?.split('?')[0];
-                                if (path) await supabase.storage.from('documentos-corporativos').remove([path]);
-                              } catch (e) { console.error(e); }
+                            // V140: primero el archivo (si no se puede borrar, no se borra la ficha para no dejarlo huérfano)
+                            const ruta = rutaDocumentoCorp(doc);
+                            if (ruta) {
+                              const { error: eArchivo } = await supabase.storage.from(BUCKET_DOCS_CORP).remove([ruta]);
+                              if (eArchivo) { alert('❌ No se pudo borrar el archivo: ' + eArchivo.message); return; }
                             }
-                            await supabase.from('documentos_corporativos').delete().eq('id', doc.id);
+                            const { error: eFicha } = await supabase.from('documentos_corporativos').delete().eq('id', doc.id);
+                            if (eFicha) { alert('❌ Se borró el archivo pero no la ficha: ' + eFicha.message); return; }
                             refetchDocumentosCorp();
                           }
                         }}
@@ -30206,7 +30239,13 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
         alert('❌ El archivo es demasiado grande. Máximo 50 MB.');
         return;
       }
-      
+      // V140: los certificados electrónicos no se guardan en el ERP
+      if (/\.(p12|pfx)$/i.test(file.name)) {
+        alert('⛔ Los certificados electrónicos (.p12 / .pfx) no se suben al ERP: guárdalos en el ordenador de su titular o en un gestor de contraseñas.');
+        e.target.value = '';
+        return;
+      }
+
       setUploading(true);
       try {
         const ext = file.name.split('.').pop().toLowerCase();
@@ -30214,19 +30253,16 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
         const safeName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_');
         const fileName = `${form.categoria || 'otros'}/${timestamp}-${safeName}`;
         
-        const { data, error } = await supabase.storage
-          .from('documentos-corporativos')
+        const { error } = await supabase.storage
+          .from(BUCKET_DOCS_CORP)
           .upload(fileName, file);
-        
+
         if (error) throw error;
-        
-        const { data: urlData } = supabase.storage
-          .from('documentos-corporativos')
-          .getPublicUrl(fileName);
-        
+
+        // V140: el bucket es privado: se guarda la ruta del archivo y se abre con un enlace firmado (abrirDocumentoCorp)
         setForm({
           ...form,
-          archivo_url: urlData.publicUrl,
+          archivo_url: fileName,
           archivo_nombre: file.name,
           archivo_tipo: ext,
           archivo_tamano_bytes: file.size,
@@ -30236,7 +30272,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
       } catch (err) {
         console.error('Error subiendo archivo:', err);
         if (err.message?.includes('not found') || err.message?.includes('Bucket')) {
-          alert(`❌ Falta crear el bucket "documentos-corporativos" en Supabase Storage.\n\nVe a Supabase Dashboard → Storage → New bucket:\n- Nombre: documentos-corporativos\n- Public: ON`);
+          alert(`❌ Falta crear el bucket "documentos-corporativos" en Supabase Storage.\n\nVe a Supabase Dashboard → Storage → New bucket:\n- Nombre: documentos-corporativos\n- Public: OFF (privado)\n\nY ejecuta el SQL V140 (permisos).`);
         } else {
           alert('❌ Error al subir: ' + err.message);
         }
@@ -30322,8 +30358,8 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
                   {form.archivo_tamano_bytes && ` · ${(form.archivo_tamano_bytes / 1024).toFixed(0)} KB`}
                 </p>
               </div>
-              <button 
-                onClick={() => window.open(form.archivo_url, '_blank')}
+              <button
+                onClick={() => abrirDocumentoCorp(form)} // V140: enlace firmado (bucket privado)
                 className="p-2 text-blue-600 hover:bg-blue-50 rounded"
                 type="button"
               >
