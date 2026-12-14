@@ -6,7 +6,8 @@
 //   · lecturas: pide únicamente las columnas que puede leer (en `clientes` un select=* daría error por sus
 //     columnas cerradas: tokens, Stripe, IBAN) y quita de cada consulta las columnas cerradas;
 //   · escrituras, RPC, Edge Functions y subidas de archivos que no estén en las listas de abajo: ni se intentan;
-//     devuelven el error RF_SOLO_LECTURA («Cuenta de solo lectura…»), que la web enseña como cualquier error.
+//     devuelven el error RF_SOLO_LECTURA («Cuenta de solo lectura…»), que la web enseña como cualquier error;
+//   · archivos: listar y descargar con su sesión; enlaces firmados no (abrirDocumentoCorp descarga el archivo).
 // Va en el `fetch` del cliente de Supabase (createClient … { global: { fetch } }), así que cubre todo el ERP sin
 // tocar cada pantalla, y solo actúa con un token cuyo role es 'lector_erp': para el resto de cuentas no cambia nada.
 //
@@ -44,6 +45,8 @@ export function datosToken(token) {
   ultimoToken = { token, datos };
   return datos;
 }
+// ¿Es un token de la cuenta de solo lectura?
+export const esTokenLector = (token) => datosToken(token)?.role === ROL_LECTOR_BD;
 
 // Lista de un select de PostgREST partida por las comas de primer nivel (no las de dentro de los paréntesis)
 export function partirSelect(s) {
@@ -102,7 +105,9 @@ export function decidir(metodo, url, cuerpo) {
   }
   if (ruta.startsWith('/storage/v1/')) {
     if (m === 'GET' || m === 'HEAD') return { permitir: true }; // descargar
-    if (m === 'POST' && /^\/storage\/v1\/object\/(sign|list)\//.test(ruta)) return { permitir: true }; // enlace firmado y listar
+    if (m === 'POST' && /^\/storage\/v1\/object\/list(-v2)?\//.test(ruta)) return { permitir: true }; // listar
+    // Enlaces firmados no: se descargan sin sesión y valen hasta que caducan (también lo impide Storage, SQL V141)
+    if (m === 'POST' && /^\/storage\/v1\/object\/sign\//.test(ruta)) return { permitir: false, motivo: 'archivos: enlace firmado' };
     if (m === 'POST' && /^\/storage\/v1\/bucket\/?$/.test(ruta)) return { permitir: false, motivo: 'crear un bucket' };
     return { permitir: false, motivo: `archivos: ${m} ${ruta.replace('/storage/v1/', '')}` };
   }

@@ -17,7 +17,8 @@
 --    los tokens del área de cliente ni los identificadores de Stripe. Tampoco, salvo que se habilite,
 --    el IBAN de clientes y remesas ni el DNI de las compras a particulares (ver la guía).
 --    De ajustes_sistema solo las claves de la lista; de user_profiles solo su propio perfil.
--- 4) Archivos: puede listar y descargar (no subir, cambiar ni borrar) en documentos-corporativos y facturas-gastos.
+-- 4) Archivos: puede listar y descargar con su sesión (no subir, cambiar, borrar ni crear enlaces firmados) en
+--    documentos-corporativos y facturas-gastos.
 -- 5) usuario_activo() devuelve false para un perfil 'lector': si su sesión llegara como `authenticated`
 --    (p. ej. antes de que se renueve el token), no ve ni toca nada. Las demás cuentas no cambian.
 -- 6) Tareas programadas (pg_cron): llaman a las Edge Functions con la cabecera x-rootflow-cron y un secreto
@@ -45,12 +46,16 @@ ALTER ROLE lector_erp SET statement_timeout = '20s';
 -- 2) Funciones de apoyo
 -- ---------------------------------------------------------------------
 -- ¿La sesión es una cuenta de solo lectura ACTIVA? (la miran todas las políticas de lector_erp)
+-- Y su sesión sigue abierta: al revocar las sesiones (o al cerrar sesión) el token ya emitido deja de valer
+-- al momento en la base de datos, Storage y Realtime, sin esperar a que caduque (Auth y las funciones ya lo rechazan).
 CREATE OR REPLACE FUNCTION public.lector_activo()
 RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = ''
 AS $$
   SELECT COALESCE((SELECT p.activo FROM public.user_profiles p WHERE p.id = auth.uid() AND p.rol = 'lector'), false)
+     AND EXISTS (SELECT 1 FROM auth.sessions s
+                  WHERE s.id = NULLIF(auth.jwt() ->> 'session_id', '')::uuid AND s.user_id = auth.uid())
 $$;
 REVOKE ALL ON FUNCTION public.lector_activo() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.lector_activo() TO lector_erp, service_role;
@@ -242,13 +247,16 @@ CREATE POLICY lector_leer ON public.user_profiles FOR SELECT TO lector_erp
 
 -- ---------------------------------------------------------------------
 -- 4) Archivos: listar y descargar en los dos buckets del ERP (nada de subir, mover ni borrar)
+--    Siempre con su sesión: no puede crear enlaces firmados, porque un enlace firmado se descarga sin sesión y
+--    sigue valiendo hasta que caduca aunque la cuenta se desactive (la web le abre los documentos descargándolos).
 -- ---------------------------------------------------------------------
 GRANT USAGE ON SCHEMA storage TO lector_erp;
 GRANT SELECT ON storage.objects TO lector_erp;
 GRANT SELECT ON storage.buckets TO lector_erp;
 DROP POLICY IF EXISTS lector_leer_archivos ON storage.objects;
 CREATE POLICY lector_leer_archivos ON storage.objects FOR SELECT TO lector_erp
-  USING (bucket_id = ANY (ARRAY['documentos-corporativos', 'facturas-gastos']) AND (SELECT public.lector_activo()));
+  USING (bucket_id = ANY (ARRAY['documentos-corporativos', 'facturas-gastos']) AND (SELECT public.lector_activo())
+         AND COALESCE(current_setting('storage.operation', true), '') NOT IN ('storage.object.sign', 'storage.object.sign_many'));
 DROP POLICY IF EXISTS lector_ver_buckets ON storage.buckets;
 CREATE POLICY lector_ver_buckets ON storage.buckets FOR SELECT TO lector_erp
   USING (id = ANY (ARRAY['documentos-corporativos', 'facturas-gastos']) AND (SELECT public.lector_activo()));

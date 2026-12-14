@@ -29,7 +29,7 @@ import { fechaVencimientoFactura, plazoCliente, PLAZO_PAGO_DEFECTO } from './pla
 import { activarMejorasUI } from './tablasInteractivas.js'; // V99: tablas ordenables/filtrables y notas en ⓘ
 import { activarPlegables, plegarTodos } from './plegables.js'; // V133: bloques plegables con flechita en todas las secciones
 import { FRECUENCIAS_RECURRENTE, DIAS_SEMANA, primeraEntrega, proximaEntregaDesde, proximasEntregas, entregasAGenerar, diaDeSemana, sumarDias } from './recurrentes.js'; // V90
-import { crearFetchSoloLectura, MENSAJE_SOLO_LECTURA, ROL_LECTOR_BD } from './soloLectura.js'; // V141: cuenta de solo lectura (Instinct)
+import { crearFetchSoloLectura, MENSAJE_SOLO_LECTURA, ROL_LECTOR_BD, esTokenLector } from './soloLectura.js'; // V141: cuenta de solo lectura (Instinct)
 
 // ==================== SUPABASE CONFIG ====================
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || 'YOUR_SUPABASE_URL';
@@ -60,6 +60,22 @@ const abrirDocumentoCorp = async (doc) => {
   try {
     if (w) { w.opener = null; w.document.write('<p style="font-family:system-ui,sans-serif;color:#666;padding:24px">Abriendo el documento…</p>'); w.document.close(); }
   } catch (e) { /* ventana sin acceso: se navega igual */ }
+  // V141: la cuenta de solo lectura no crea enlaces firmados (se descargan sin sesión y valen hasta que caducan):
+  // descarga el archivo con su sesión y lo abre desde la memoria del navegador.
+  const { data: sesion } = await supabase.auth.getSession();
+  if (esTokenLector(sesion?.session?.access_token)) {
+    const { data: archivo, error: errArchivo } = await supabase.storage.from(BUCKET_DOCS_CORP).download(ruta);
+    if (errArchivo || !archivo) {
+      if (w) w.close();
+      alert('❌ No se pudo abrir el documento: ' + (errArchivo?.message || 'no se ha descargado'));
+      return;
+    }
+    const enlace = URL.createObjectURL(archivo);
+    setTimeout(() => URL.revokeObjectURL(enlace), 5 * 60 * 1000);
+    if (w && !w.closed) w.location.replace(enlace);
+    else if (!window.open(enlace, '_blank')) alert('⚠️ El navegador ha bloqueado la ventana: permite las ventanas emergentes de esta web.');
+    return;
+  }
   const { data, error } = await supabase.storage.from(BUCKET_DOCS_CORP).createSignedUrl(ruta, 3600);
   if (error || !data?.signedUrl) {
     if (w) w.close();
@@ -814,6 +830,7 @@ const CONSEJOS_ERP = [
   ['📦', 'Haz un recuento de semillas, sustrato y envases de vez en cuando (Rentabilidad → Aprovisionamientos): la diferencia es merma.'],
   ['🕓', 'Ajustes → Historial de cambios dice quién cambió qué y cuándo (antes → después) en clientes, pedidos, facturas, gastos…'],
   ['👥', 'Ajustes → Usuarios: cada persona ve solo las secciones de su rol. Las cuentas nuevas entran desactivadas hasta que un admin las activa.'],
+  ['👁️', 'El rol «Solo lectura (Instinct)» consulta, descarga y exporta todo el ERP sin poder cambiar ni enviar nada. Desactivarlo en Ajustes → Usuarios le corta el acceso al momento.'], // V141
   ['🎯', 'Vigila el €/kg de cada línea en el Dashboard: el plan es 44 €/kg en distribución y 173 €/kg en restaurantes.'],
   ['💶', 'Por cobrar del Dashboard se ordena por antigüedad: lo de más de 30 días es lo primero que hay que reclamar.'],
 ];

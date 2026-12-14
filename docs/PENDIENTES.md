@@ -22,8 +22,25 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 ## 1. 🟠 Seguridad: lo que queda tras la V104
 
 - ✅ (V104) Las tablas ya solo se leen y modifican con sesión iniciada.
-- **SQL V140** (documentos corporativos privados): ejecutarlo **después** de publicar la V140 en producción; antes, la versión anterior dejaría de abrir los documentos.
-- **`facturas-gastos` sigue siendo público** (V140): ya no se puede listar sin sesión, pero quien tenga el enlace de una factura, extracto o justificante lo descarga sin sesión y el enlace no caduca. Pasarlo a privado como Documentos (V140: guardar la ruta, abrir con `createSignedUrl`) en todos los sitios que lo usan:
+- **V141, cuenta de solo lectura para Instinct: sin desplegar.** Cuando Peri dé el visto bueno, en este orden:
+  1. SQL V141;
+  2. Edge Functions V141: las 7 desplegadas, cada una con el «Verify JWT» que tiene ahora;
+  3. fusionar la rama en `main`;
+  4. dar de alta la cuenta.
+
+  Todo está en `docs/INSTINCT-CUENTA-LECTURA.md`.
+- **Las Edge Functions aceptan a un usuario `@rootflow.es` desactivado** (ya pasaba antes de la V141). `acceso.js` mantiene la regla «email del dominio confirmado» para no cambiar los permisos de las demás cuentas.
+  - Arreglo: exigir también `user_profiles.activo` en `quienLlama` (tipo `erp`).
+  - `api/sii.js` sí mira `activo`, pero no comprueba `email_confirmed_at`.
+- **`user_profiles` se lee entero con cualquier sesión**: la política SELECT es `USING (true)` para `authenticated`. Con el registro abierto (ver más abajo), cualquiera que se cree una cuenta ve los emails, nombres y roles de todos los usuarios.
+  - Arreglo: limitarla a `usuario_activo()` o al propio perfil.
+  - La cuenta de solo lectura (V141) solo ve el suyo.
+- **Funciones antiguas que siguen publicadas en Supabase y no se usan**:
+  - `send-mail`, `swift-handler` y `supabase-functions-deploy-send-email`: plantillas «Hello …» sin efecto;
+  - `banco-diag`: responde 410.
+
+  Borrarlas en Supabase → Edge Functions cuando Peri dé el OK: no se puede deshacer.
+- **`facturas-gastos` sigue siendo público** (V140; también para la cuenta de solo lectura de la V141: las URLs de `gastos.factura_url` se abren sin sesión): ya no se puede listar sin sesión, pero quien tenga el enlace de una factura, extracto o justificante lo descarga sin sesión y el enlace no caduca. Pasarlo a privado como Documentos (V140: guardar la ruta, abrir con `createSignedUrl`) en todos los sitios que lo usan:
   - las 6 subidas de `App.jsx` (`.from('facturas-gastos')`), que hoy guardan `getPublicUrl`;
   - los enlaces `<a href>` a `factura_url` / `archivo_url` de gastos, facturas recibidas, extractos, recibos TPV y socios;
   - las descargas con `fetch` (el zip para la asesoría y los extractos);
