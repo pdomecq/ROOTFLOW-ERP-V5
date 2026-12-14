@@ -29,11 +29,14 @@ import { fechaVencimientoFactura, plazoCliente, PLAZO_PAGO_DEFECTO } from './pla
 import { activarMejorasUI } from './tablasInteractivas.js'; // V99: tablas ordenables/filtrables y notas en ⓘ
 import { activarPlegables, plegarTodos } from './plegables.js'; // V133: bloques plegables con flechita en todas las secciones
 import { FRECUENCIAS_RECURRENTE, DIAS_SEMANA, primeraEntrega, proximaEntregaDesde, proximasEntregas, entregasAGenerar, diaDeSemana, sumarDias } from './recurrentes.js'; // V90
+import { crearFetchSoloLectura, MENSAJE_SOLO_LECTURA, ROL_LECTOR_BD } from './soloLectura.js'; // V141: cuenta de solo lectura (Instinct)
 
 // ==================== SUPABASE CONFIG ====================
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || 'YOUR_SUPABASE_URL';
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || 'YOUR_SUPABASE_ANON_KEY';
-const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+// V141: con la cuenta de solo lectura, el fetch pide solo las columnas que puede leer y no deja salir escrituras,
+// envíos ni subidas (src/soloLectura.js). Para el resto de cuentas es el fetch de siempre.
+const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { global: { fetch: crearFetchSoloLectura() } });
 
 // V140: los documentos corporativos (escrituras, DNI, contratos…) están en un bucket PRIVADO: se abren con un
 // enlace firmado que caduca en 1 h (abrirDocumentoCorp), nunca con la URL pública. En documentos_corporativos.archivo_url
@@ -454,6 +457,9 @@ const ROLES_ERP = {
   comercial: { label: 'Comercial', desc: 'Clientes, leads, presupuestos, pedidos y tarifas', secciones: ['dashboard', 'calendario', 'leads', 'muestras', 'clientes', 'presupuestos', 'pedidos', 'rutas', 'productos', 'tarifas', 'albaranes', 'desarrollo'], color: 'bg-blue-100 text-blue-700' },
   produccion: { label: 'Producción', desc: 'Lotes, planificación, albaranes, stock y ambiente', secciones: ['dashboard', 'calendario', 'pedidos', 'rutas', 'productos', 'produccion', 'planificacion', 'albaranes', 'insumos', 'mermas', 'trazabilidad', 'ambiente'], color: 'bg-emerald-100 text-emerald-700' },
   usuario: { label: 'Sin asignar', desc: 'Solo Dashboard y Calendario hasta que un administrador le dé un rol', secciones: ['dashboard', 'calendario'], color: 'bg-neutral-100 text-neutral-600' },
+  // V141: cuenta de SOLO LECTURA (Instinct). Lista FIJA: una sección nueva NO se le abre sola (añádela aquí a propósito).
+  // Lo que puede leer lo decide la base de datos (SQL V141: lector_habilitar), no esta lista. Nunca ve Ajustes.
+  lector: { label: 'Solo lectura (Instinct)', desc: 'Consulta, busca, descarga y exporta todos los módulos; no puede crear, cambiar, borrar ni enviar nada', secciones: ['dashboard', 'calendario', 'leads', 'muestras', 'clientes', 'presupuestos', 'pedidos', 'rutas', 'productos', 'tarifas', 'facturacion', 'tesoreria', 'gastos', 'proveedores', 'informes', 'rentabilidad', 'contabilidad', 'produccion', 'planificacion', 'albaranes', 'insumos', 'desarrollo', 'mermas', 'trazabilidad', 'ambiente', 'documentos'], color: 'bg-sky-100 text-sky-700' },
 };
 // Secciones que puede ver un perfil: permisos propios (si los tiene) o los de su rol
 const seccionesDePerfil = (perfil) => {
@@ -1040,6 +1046,9 @@ const LoginPage = () => {
 // ==================== MAIN APP ====================
 const MainApp = () => {
   const { user, userProfile, signOut } = useAuth();
+  // V141: cuenta de SOLO LECTURA (Instinct): role lector_erp en su sesión o rol 'lector' en su perfil.
+  // No escribe nada (lo impide el servidor); aquí solo se evita que lo intenten las tareas automáticas al abrir el ERP.
+  const esLector = user?.role === ROL_LECTOR_BD || userProfile?.rol === 'lector';
   const [activeSection, setActiveSection] = useState('dashboard');
   // V133: en el móvil el menú lateral empieza cerrado (se abre con ☰); en el ordenador, abierto
   const [sidebarOpen, setSidebarOpen] = useState(() => typeof window === 'undefined' || window.innerWidth >= 768);
@@ -3097,9 +3106,9 @@ const MainApp = () => {
   // Al entrar en Gastos, procesar lo que haya llegado del correo y aún no se haya leído
   const hayFacturasNuevas = facturasRecibidas.some(f => f.estado === 'nueva');
   useEffect(() => {
-    if (activeSection !== 'gastos' || !hayFacturasNuevas) return;
+    if (esLector || activeSection !== 'gastos' || !hayFacturasNuevas) return; // V141: la cuenta de solo lectura no procesa nada
     invocarFuncion('leer-factura', { accion: 'procesar_pendientes' }).then(() => refetchFacturasRecibidas());
-  }, [activeSection, hayFacturasNuevas]);
+  }, [activeSection, hayFacturasNuevas, esLector]);
   // V136: el aviso «✅ N leídas» de los accesos rápidos solo vale mientras sigues en el Dashboard
   useEffect(() => { if (activeSection !== 'dashboard') setSubidaRapida(null); }, [activeSection]);
 
@@ -3842,7 +3851,7 @@ const MainApp = () => {
   const ultimaActividadRef = useRef(0);
   useEffect(() => {
     const uid = currentUser?.id;
-    if (!uid) return;
+    if (!uid || esLector) return; // V141: la cuenta de solo lectura no escribe su último acceso
     const apuntarActividad = () => {
       if (document.visibilityState === 'hidden') return;
       const ahora = Date.now();
@@ -3855,7 +3864,7 @@ const MainApp = () => {
     const eventos = ['pointerdown', 'keydown', 'visibilitychange'];
     eventos.forEach(ev => document.addEventListener(ev, apuntarActividad, { passive: true }));
     return () => eventos.forEach(ev => document.removeEventListener(ev, apuntarActividad));
-  }, [currentUser?.id]);
+  }, [currentUser?.id, esLector]);
 
   // V132: quién tiene el ERP abierto ahora (Realtime Presence: va por el websocket, no lee ni escribe la base de
   // datos). Solo viaja el id del usuario y si está usando la pestaña; el nombre se busca en user_profiles.
@@ -6173,12 +6182,12 @@ const MainApp = () => {
   // V83: mientras el ERP está abierto y el envío automático activado, lanza la ronda de envíos al entrar
   // y cada 30 minutos (además de la programación diaria de Supabase). La función no duplica envíos.
   useEffect(() => {
-    if (!envioFacturasActivo) return;
+    if (!envioFacturasActivo || esLector) return; // V141: la cuenta de solo lectura no lanza envíos
     const ronda = () => invocarPortal({ accion: 'cron_enviar_facturas' }).then(r => { if (r?.enviadas > 0) refetchFacturas(); });
     const t0 = setTimeout(ronda, 15000);
     const t = setInterval(ronda, 30 * 60 * 1000);
     return () => { clearTimeout(t0); clearInterval(t); };
-  }, [envioFacturasActivo]);
+  }, [envioFacturasActivo, esLector]);
 
   // Envía al cliente solo el enlace a su área de cliente.
   const enviarEnlaceAreaCliente = async (cliente) => {
@@ -12455,7 +12464,7 @@ ${pedidoLinea ? `^FO260,258
   // ==================== NAV ====================
   // V105: permisos por sección (rol del usuario o permisos propios)
   const misSecciones = seccionesDePerfil(currentUserProfile);
-  const puedeVer = (seccion) => seccion === 'ajustes' || misSecciones.includes(seccion);
+  const puedeVer = (seccion) => (seccion === 'ajustes' ? !esLector : misSecciones.includes(seccion)); // V141: la cuenta de solo lectura no ve Ajustes
   const soyAdmin = currentUserProfile?.rol === 'admin' || !currentUserProfile || !('permisos' in (currentUserProfile || {}));
   const NavItem = ({ icon: Icon, label, section, badge }) => !puedeVer(section) ? null : (
     <button onClick={() => { setActiveSection(section); if (window.innerWidth < 768) setSidebarOpen(false); }} className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all ${activeSection === section ? 'bg-orange-500 text-white shadow-lg shadow-orange-500/25' : 'text-neutral-400 hover:bg-neutral-800 hover:text-white'}`}>
@@ -13848,12 +13857,13 @@ ${pedidoLinea ? `^FO260,258
   generarRecurrentesRef.current = generarPedidosRecurrentes; // el intervalo usa siempre los datos actuales
   const hayRecurrentesActivos = pedidosRecurrentes.some(r => r.activo !== false);
   useEffect(() => {
+    if (esLector) return; // V141: la cuenta de solo lectura no genera pedidos
     if (!hayRecurrentesActivos || !pedidosRecurrentesItems.length || !clientes.length || !productos.length) return;
     if (ajusteSistema('recurrentes_auto', 'true') === 'false') return;
     const t0 = setTimeout(() => generarRecurrentesRef.current?.(), 8000);
     const t = setInterval(() => generarRecurrentesRef.current?.(), 60 * 60 * 1000);
     return () => { clearTimeout(t0); clearInterval(t); };
-  }, [hayRecurrentesActivos, pedidosRecurrentesItems.length, clientes.length, productos.length]);
+  }, [hayRecurrentesActivos, pedidosRecurrentesItems.length, clientes.length, productos.length, esLector]);
 
   // Ajuste rápido de cantidades de un recurrente (ampliar o reducir), con historial en sus notas
   const abrirAjusteRecurrente = (pr) => {
@@ -25660,6 +25670,7 @@ SELECT cron.schedule(
   
   // Fallback: auto-envío al abrir la app a partir de las 9:00 si el cron no lo hizo
   useEffect(() => {
+    if (esLector) return; // V141: la cuenta de solo lectura no envía avisos
     if (!notificacionesConfigData || !pedidoItemsData || !productosData || !variedadesData) return;
     if (notificacionesConfig.notif_siembra_pedidos === false) return;
     
@@ -25676,7 +25687,7 @@ SELECT cron.schedule(
     }, 5000);
     
     return () => clearTimeout(timer);
-  }, [notificacionesConfigData, pedidoItemsData, productosData, variedadesData]);
+  }, [notificacionesConfigData, pedidoItemsData, productosData, variedadesData, esLector]);
   
   // ==================== V71 — SIEMBRA DIARIA (fin) ====================
 
@@ -25921,7 +25932,7 @@ SELECT cron.schedule(
     // V123: useRealtime empieza con [] (no null): hay que esperar a que TODO esté cargado. Antes, con los albaranes aún
     // vacíos, se recalculaba con las líneas del pedido (sin portes) y la factura iba y venía entre pedido y albarán.
     const cargando = cargandoFacturas || cargandoAlbaranes || cargandoAlbaranPedidos || cargandoPedidoItems || l1 || l3;
-    if (cargando || !clave || autoControlEnCurso.current || autoControlFacturasRef.current === clave || !albaranesData || !albaranPedidosData || !pedidoItemsData) return;
+    if (esLector || cargando || !clave || autoControlEnCurso.current || autoControlFacturasRef.current === clave || !albaranesData || !albaranPedidosData || !pedidoItemsData) return; // V141: la cuenta de solo lectura no corrige nada
     // V134: con facturas, pedidos y albaranes en tiempo real, lo que guarda otro usuario llega a cada tabla por
     // separado: se espera a que no quede ninguna lectura pendiente y lleve 4 s sin cambiar nada, para no «corregir»
     // una factura recién puesta al día contra un albarán que aún no ha llegado (o al revés).
@@ -25939,7 +25950,7 @@ SELECT cron.schedule(
     t = setTimeout(intentar, 4000);
     return () => clearTimeout(t);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [controlFacturas, cargandoFacturas, cargandoAlbaranes, cargandoAlbaranPedidos, cargandoPedidoItems, l1, l3]);
+  }, [controlFacturas, cargandoFacturas, cargandoAlbaranes, cargandoAlbaranPedidos, cargandoPedidoItems, l1, l3, esLector]);
 
 
   // Fecha que decide el descuento de un albarán: la de entrega (es la que figura en la factura)
@@ -32919,9 +32930,9 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
             <h1 className="text-3xl font-black text-neutral-900">Contabilidad</h1>
             <p className="text-neutral-500 font-medium">Resumen fiscal y flujo de caja - Año {year}</p>
           </div>
-          <Button variant="secondary" onClick={() => setActiveSection('ajustes')}>
+          {!esLector && <Button variant="secondary" onClick={() => setActiveSection('ajustes')}>{/* V141 */}
             <Settings size={16} /> Ajustes
-          </Button>
+          </Button>}
         </div>
         {tabsContabilidad}{/* V125 */}
 
@@ -35461,8 +35472,8 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
                         </div>
                       </div>
                       
-                      {/* Opciones del menú */}
-                      <div className="py-2">
+                      {/* Opciones del menú (V141: la cuenta de solo lectura no tiene Ajustes) */}
+                      {!esLector && <div className="py-2">
                         <button
                           onClick={() => { setActiveSection('ajustes'); setShowUserMenu(false); }}
                           className={`w-full flex items-center gap-3 px-4 py-3 ${darkMode ? 'hover:bg-neutral-700 text-neutral-200' : 'hover:bg-neutral-50 text-neutral-700'} transition-colors`}
@@ -35506,8 +35517,8 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
                             <p className={`text-xs ${darkMode ? 'text-neutral-500' : 'text-neutral-400'}`}>Ver equipo registrado</p>
                           </div>
                         </button>
-                      </div>
-                      
+                      </div>}
+
                       {/* Cerrar sesión */}
                       <div className={`border-t ${darkMode ? 'border-neutral-700' : 'border-neutral-200'} py-2`}>
                         <button
@@ -35526,6 +35537,12 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
           </div>
         </header>
         <div className="p-4 md:p-8" data-rf-seccion={seccionVisible}>{/* V133: data-rf-seccion = zona de los bloques plegables (src/plegables.js) */}
+          {/* V141: aviso fijo con la cuenta de solo lectura (Instinct) */}
+          {esLector && (
+            <div data-rf-no data-rf-solo-lectura className="mb-4 rounded-xl border border-sky-300 bg-sky-50 text-sky-800 px-4 py-2 text-sm font-medium">
+              👁️ {MENSAJE_SOLO_LECTURA}
+            </div>
+          )}
           {/* V105: si el usuario no tiene permiso para la sección, no se pinta */}
           {!puedeVer(activeSection) && (
             <Card className="p-8 text-center max-w-lg mx-auto"><p className="text-4xl mb-2">🔒</p><p className="font-bold text-lg">No tienes acceso a esta sección</p><p className="text-sm text-neutral-500 mt-1">Pide a un administrador que te lo active en Ajustes → Usuarios y permisos.</p><Button className="mt-4 mx-auto" onClick={() => setActiveSection('dashboard')}>Ir al Dashboard</Button></Card>

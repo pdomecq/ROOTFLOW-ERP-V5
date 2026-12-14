@@ -11,17 +11,26 @@
 //   3. Secrets necesarios: RESEND_API_KEY (email) y SLACK_WEBHOOK_URL (Slack, el mismo
 //      que ya usa send-slack). Si falta alguno: supabase secrets set RESEND_API_KEY=re_xxx
 //
-// PRUEBA MANUAL (sin esperar a las 9:00):
-//   curl "https://deebnsbrvtmstakchxan.supabase.co/functions/v1/siembra-diaria?force=1"
+// PRUEBA MANUAL (sin esperar a las 9:00): con la sesión de un usuario del ERP (?force=1).
+//
+// V141: solo la llaman pg_cron con la cabecera x-rootflow-cron (ver el SQL V141) o un usuario del ERP.
+//       Si se vuelve a programar, la tarea tiene que mandar esa cabecera como las tareas rootflow-*.
 // =====================================================
 
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { quienLlama, permitido, rechazo } from "./acceso.js"; // V141 (copia de supabase/functions/_compartido)
+
+// V141: pg_cron o un usuario del ERP; la cuenta de solo lectura no (manda avisos por Slack y email)
+const REGLAS = { cron: true, erp: true };
 
 const ESTADOS_ACTIVOS = ["pendiente", "confirmado", "preparando"];
 const FROM_EMAIL = Deno.env.get("FROM_EMAIL") || "Rootflow ERP <info@rootflow.es>";
 
 Deno.serve(async (req) => {
   try {
+    // V141: control de acceso
+    const quien = await quienLlama(req, createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!));
+    if (!permitido(quien, "siembra", REGLAS)) return rechazo(quien);
     const url = new URL(req.url);
     const force = url.searchParams.get("force") === "1";
 

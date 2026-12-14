@@ -30,10 +30,23 @@
 //     { accion: 'cron_enviar_facturas' }   → solo hace algo si el envío automático está activado en el ERP
 //     { accion: 'cron_recordatorios' }     → V91 (pg_cron L-V, SQL V91): recordatorios de facturas vencidas
 //     { accion: 'cron_control_facturas' }  → V97 (pg_cron diario, SQL V97): facturas que no cuadran con su albarán → Slack
+//
+// V141: las acciones cron_* y admin_* exigen la cabecera x-rootflow-cron de pg_cron o una sesión del ERP
+//       (acceso.js; antes las cron_* las podía lanzar cualquiera). La cuenta de solo lectura (Instinct) solo
+//       puede usar las de consulta de REGLAS.lector: PDF y estado de envíos y recordatorios.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { PDFDocument, StandardFonts, rgb } from "npm:pdf-lib@1.17.1";
 import { importeEsperado, cuadra, revisarFacturas } from "./controlFacturas.js"; // V97
+import { quienLlama, permitido, rechazo } from "./acceso.js"; // V141 (copia de supabase/functions/_compartido)
+
+// V141: quién puede usar cada acción. Lo que no está aquí no se permite (las de cliente van con su token).
+// La cuenta de solo lectura: solo consultas, nunca nada que envíe, cobre o cambie datos.
+const REGLAS = {
+  cron: ["cron_enviar_facturas", "cron_recordatorios", "cron_control_facturas"],
+  erp: true,
+  lector: ["admin_pdf", "admin_estado_envios", "admin_estado_recordatorios"],
+};
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -48,7 +61,6 @@ const MAX_SOLICITUDES_PENDIENTES = 5;
 const MAX_CANTIDAD = 1000;
 const MAX_ENVIOS_POR_EJECUCION = 30;
 const MAX_INTENTOS_ENVIO = 3;
-const DOMINIO_ERP = "@rootflow.es";
 
 // Copia de src/empresa.js (la función se despliega sola y no puede importar el front).
 // Si cambias un dato de la empresa, cámbialo en los dos sitios.
@@ -85,6 +97,14 @@ Deno.serve(async (req) => {
   const accion = String(body?.accion || "datos");
 
   try {
+    // V141: acciones automáticas y del ERP: cabecera de pg_cron o sesión del ERP (y la lista de la cuenta de solo lectura)
+    let usuario = "";
+    if (accion.startsWith("cron_") || accion.startsWith("admin_")) {
+      const quien = await quienLlama(req, supabase);
+      if (!permitido(quien, accion, REGLAS)) return rechazo(quien, corsHeaders);
+      usuario = quien.email || "";
+    }
+
     // ---------- Programado: solo envía si el automático está activado ----------
     if (accion === "cron_enviar_facturas") {
       const r = await ejecutarEnvios(supabase, { forzar: false, origen: "automatico" });
@@ -101,8 +121,6 @@ Deno.serve(async (req) => {
 
     // ---------- ERP ----------
     if (accion.startsWith("admin_")) {
-      const usuario = await usuarioERP(req, supabase);
-      if (!usuario) return json({ error: "Solo para usuarios del ERP" }, 401);
       if (accion === "admin_estado_envios") return json(await estadoEnvios(supabase));
       if (accion === "admin_enviar_pendientes") return json(await ejecutarEnvios(supabase, { forzar: true, origen: usuario }));
       if (accion === "admin_enviar_factura") return json(await enviarFacturaManual(supabase, body, usuario));
@@ -144,16 +162,6 @@ Deno.serve(async (req) => {
     return json({ error: "Error inesperado: " + ((e as any)?.message || e) }, 500);
   }
 });
-
-// Usuario del ERP: sesión de Supabase con email confirmado @rootflow.es
-async function usuarioERP(req: Request, supabase: any): Promise<string | null> {
-  const jwt = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
-  if (!jwt) return null;
-  const { data, error } = await supabase.auth.getUser(jwt);
-  const u = data?.user;
-  if (error || !u?.email || !u.email.toLowerCase().endsWith(DOMINIO_ERP) || !u.email_confirmed_at) return null;
-  return u.email;
-}
 
 // ==================== DATOS ====================
 const describirCon = (prodById: Map<any, any>, varById: Map<any, any>) => (productoId: any, nombreGuardado?: string) => {
