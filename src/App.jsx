@@ -14,6 +14,7 @@ import {
   Banknote, CalendarClock, PackageCheck, RotateCcw, Calculator, Sparkles, Globe, ExternalLink, Inbox, Camera
 } from 'lucide-react';
 import { Copy, ChevronsUpDown, ChevronsDownUp } from 'lucide-react'; // V133: plegar/desplegar todo
+import { LocateFixed, Footprints, MapPinned } from 'lucide-react'; // V142: mapa de prospección
 import { reconstruirSaldos, resumenMensual, pagosRecurrentes, prevision as previsionTesoreria, saldoEn, diasCobro, clasificarMovimiento, TIPOS_MOVIMIENTO, planContabilizarBanco, lineasAsientoBanco, CONTRAPARTIDAS_BANCO, socioDeMovimiento, conciliacionMensual, GRUPOS_CONTRAPARTIDA, textoReglaSugerido, reglaDeMovimiento, conceptoLegible, detalleConcepto } from './tesoreria.js'; // V107 · V108 · V137
 import { EMPRESA, LOGO_URL, PORTAL_CLIENTE_URL } from './empresa.js'; // V82
 import { calcularRentabilidad, mesesEntre } from './rentabilidad.js'; // V86
@@ -30,6 +31,9 @@ import { activarMejorasUI } from './tablasInteractivas.js'; // V99: tablas orden
 import { activarPlegables, plegarTodos } from './plegables.js'; // V133: bloques plegables con flechita en todas las secciones
 import { FRECUENCIAS_RECURRENTE, DIAS_SEMANA, primeraEntrega, proximaEntregaDesde, proximasEntregas, entregasAGenerar, diaDeSemana, sumarDias } from './recurrentes.js'; // V90
 import { crearFetchSoloLectura, MENSAJE_SOLO_LECTURA, ROL_LECTOR_BD, esTokenLector } from './soloLectura.js'; // V141: cuenta de solo lectura (Instinct)
+import { ESTADOS_PROSPECCION, ESTADOS_ABIERTOS, estadoDe as estadoLocalProsp, esVisitado, normalizar as normalizarTexto, CAMPOS_IMPORTACION, leerHoja, prepararImportacion, geocodificarLocal, urlInversa, direccionDeInversa, distanciaKm, textoDistancia, resumenZonas, masCercanos, rutaGoogleMaps, comoLlegar, verEnGoogleMaps, emparejarConCRM, tipoClienteDeLocal, fechaDentroDe, DIAS_SEGUIMIENTO, claveLocal, cpValido, ordenarRuta, estadoDesdeLead } from './prospeccion.js'; // V142: prospección de restaurantes (mapa de Nico)
+// V142: el mapa (Leaflet, ~150 KB) se descarga solo al abrir Comercial → Prospección
+const MapaProspeccion = React.lazy(() => import('./MapaProspeccion.jsx'));
 
 // ==================== SUPABASE CONFIG ====================
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || 'YOUR_SUPABASE_URL';
@@ -295,13 +299,41 @@ const datosEnCalma = (ms) => recargasPendientes.size === 0 && Date.now() - ultim
 // V134: etiquetas sin `zpl_contenido` (≈ 17 KB por etiqueta, 2,9 MB de las 4 MB que bajaba el ERP al abrirse);
 // la ZPL se pide al copiar o descargar una etiqueta (`zplDeEtiqueta`) y se precarga al abrir Producción → Empaquetado
 const COLUMNAS_ETIQUETAS = 'id,created_at,updated_at,tipo,descripcion,unidades,impresa,fecha_impresa,producto_id,lote_id,pedido_id,cliente_id,muestra_id,socio_id';
-const useRealtime = (table, { columnas = '*' } = {}) => {
+// V142: aplica a la lista los avisos de tiempo real (alta, cambio o borrado de filas) sin volver a leer la tabla.
+// Para tablas grandes que cambian fila a fila (los ~5.000 locales de prospección): releerla entera por cada
+// visita o cada punto situado en el mapa serían megas en el móvil.
+const aplicarAvisosRealtime = (prev, cola) => {
+  const cambios = new globalThis.Map();
+  const borrados = new Set();
+  for (const p of cola) {
+    if (p.eventType === 'DELETE') { const id = p.old?.id; if (id != null) { borrados.add(id); cambios.delete(id); } continue; }
+    const fila = p.new;
+    if (!fila || fila.id == null) continue;
+    borrados.delete(fila.id);
+    cambios.set(fila.id, { ...(cambios.get(fila.id) || {}), ...fila });
+  }
+  if (!cambios.size && !borrados.size) return prev;
+  const vistos = new Set();
+  const lista = [];
+  for (const f of prev) {
+    if (borrados.has(f.id)) continue;
+    const c = cambios.get(f.id);
+    if (c) { vistos.add(f.id); lista.push({ ...f, ...c }); } else lista.push(f);
+  }
+  const altas = [...cambios.values()].filter(f => !vistos.has(f.id))
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')) || (Number(b.id) - Number(a.id)));
+  return altas.length ? [...altas, ...lista] : lista;
+};
+// V142: `activa` = false no lee ni se suscribe hasta que haga falta (tablas de una sección que casi nunca se abre);
+// `incremental` = los avisos se aplican fila a fila (aplicarAvisosRealtime) en vez de releer la tabla entera.
+const useRealtime = (table, { columnas = '*', activa = true, incremental = false } = {}) => {
   const [data, setData] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const recargaRef = useRef({ t: null, repaso: null, primero: 0, avisos: 0, rafaga: false, oculta: false, turno: 0, firma: null, unido: false });
+  const recargaRef = useRef({ t: null, repaso: null, primero: 0, avisos: 0, rafaga: false, oculta: false, turno: 0, firma: null, unido: false, cola: [], tCola: null, repasoInc: null });
 
   const fetchData = async () => {
+    if (!activa) return; // V142: tabla todavía sin abrir
     const r = recargaRef.current;
     if (r.t) { clearTimeout(r.t); r.t = null; }
     if (r.avisos >= RAFAGA_AVISOS) r.rafaga = true; // la consume la última lectura que termine
@@ -343,8 +375,11 @@ const useRealtime = (table, { columnas = '*' } = {}) => {
         setError(e);
       } else {
         setError(null);
-        const firma = JSON.stringify(d || []); // V134: sin cambios, no se repinta (ver arriba)
-        if (firma !== r.firma) { r.firma = firma; ultimoCambioDatos = Date.now(); setData(d || []); }
+        if (incremental) { r.firma = null; ultimoCambioDatos = Date.now(); setData(d || []); } // V142: tablas grandes, sin comparar
+        else {
+          const firma = JSON.stringify(d || []); // V134: sin cambios, no se repinta (ver arriba)
+          if (firma !== r.firma) { r.firma = firma; ultimoCambioDatos = Date.now(); setData(d || []); }
+        }
       }
     } catch (err) {
       if (turno !== recargaRef.current.turno) return;
@@ -361,8 +396,22 @@ const useRealtime = (table, { columnas = '*' } = {}) => {
   const setDataExterno = useCallback((v) => { recargaRef.current.firma = null; setData(v); }, []);
 
   useEffect(() => {
+    if (!activa) return; // V142: ni lectura ni suscripción hasta que se abre
     fetchData();
     const r = recargaRef.current;
+    // V142: modo incremental. Los avisos se juntan 0,6 s y se aplican de una vez; tras una ráfaga (importar el
+    // listado, situar locales en el mapa) se relee la tabla una vez, 20 s después de la última, por si se perdió alguno.
+    const vaciarCola = () => {
+      r.tCola = null;
+      const cola = r.cola; r.cola = [];
+      if (!cola.length) return;
+      r.firma = null;
+      setData(prev => aplicarAvisosRealtime(prev, cola));
+      if (cola.length >= RAFAGA_AVISOS) {
+        if (r.repasoInc) clearTimeout(r.repasoInc);
+        r.repasoInc = setTimeout(() => { r.repasoInc = null; fetchData(); }, 20000);
+      }
+    };
     // V134: recarga agrupada tras los avisos de tiempo real (ver arriba)
     const programar = () => {
       recargasPendientes.add(r);
@@ -377,9 +426,16 @@ const useRealtime = (table, { columnas = '*' } = {}) => {
     const alVolver = () => { if (document.visibilityState === 'visible' && r.oculta) { r.oculta = false; programar(); } };
     document.addEventListener('visibilitychange', alVolver);
 
+    const alAviso = (payload) => {
+      // V142: en modo incremental se aplica la fila del aviso; si el aviso llega incompleto (fila muy grande), se relee
+      if (!incremental || payload?.errors?.length) return programar();
+      r.cola.push(payload);
+      ultimoCambioDatos = Date.now();
+      if (!r.tCola) r.tCola = setTimeout(vaciarCola, RECARGA_ESPERA_MS);
+    };
     const subscription = supabase
       .channel(`${table}_realtime_${Date.now()}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table }, programar)
+      .on('postgres_changes', { event: '*', schema: 'public', table }, alAviso)
       // V134: la primera unión no relee (acaba de leerse); cada reconexión sí, por lo que cambió sin avisar
       .subscribe((estado) => { if (estado !== 'SUBSCRIBED') return; if (r.unido) programar(); r.unido = true; });
 
@@ -387,11 +443,14 @@ const useRealtime = (table, { columnas = '*' } = {}) => {
       document.removeEventListener('visibilitychange', alVolver);
       if (r.t) { clearTimeout(r.t); r.t = null; }
       if (r.repaso) { clearTimeout(r.repaso); r.repaso = null; }
+      if (r.tCola) { clearTimeout(r.tCola); r.tCola = null; } // V142
+      if (r.repasoInc) { clearTimeout(r.repasoInc); r.repasoInc = null; }
+      r.cola = [];
       r.unido = false;
       recargasPendientes.delete(r);
       subscription.unsubscribe();
     };
-  }, [table, columnas]);
+  }, [table, columnas, activa, incremental]);
 
   return { data, loading, setData: setDataExterno, error, refetch: fetchData };
 };
@@ -458,7 +517,7 @@ const ALERTAS_STOCK_ACTIVAS = false;
 // ==================== V105: USUARIOS, ROLES Y PERMISOS ====================
 // Secciones del menú (id = activeSection). «ajustes» siempre se ve (cada uno edita su perfil).
 const SECCIONES_ERP = [
-  ['dashboard', 'Dashboard'], ['calendario', 'Calendario'], ['leads', 'Leads'], ['muestras', 'Muestras'], ['clientes', 'Clientes'],
+  ['dashboard', 'Dashboard'], ['calendario', 'Calendario'], ['leads', 'Leads'], ['prospeccion', 'Prospección'], ['muestras', 'Muestras'], ['clientes', 'Clientes'], // V142: prospección
   ['presupuestos', 'Presupuestos'], ['pedidos', 'Pedidos'], ['rutas', 'Rutas de reparto'], ['productos', 'Productos'], ['tarifas', 'Tarifas'],
   ['facturacion', 'Facturación'], ['tesoreria', 'Tesorería'], ['gastos', 'Gastos'], ['proveedores', 'Proveedores'], ['informes', 'Informes'], ['rentabilidad', 'Rentabilidad'],
   ['contabilidad', 'Contabilidad'], ['produccion', 'Producción'], ['planificacion', 'Planificación'], ['albaranes', 'Albaranes'],
@@ -470,12 +529,12 @@ const ROLES_ERP = {
   admin: { label: 'Administrador', desc: 'Todo el ERP y gestiona usuarios y permisos', secciones: TODAS_SECCIONES, color: 'bg-purple-100 text-purple-700' },
   socio: { label: 'Socio', desc: 'Todo el ERP (sin gestionar usuarios)', secciones: TODAS_SECCIONES, color: 'bg-orange-100 text-orange-700' },
   finanzas: { label: 'Finanzas', desc: 'Facturación, gastos, contabilidad e informes', secciones: ['dashboard', 'calendario', 'clientes', 'pedidos', 'albaranes', 'facturacion', 'tesoreria', 'gastos', 'proveedores', 'informes', 'rentabilidad', 'contabilidad', 'documentos'], color: 'bg-green-100 text-green-700' },
-  comercial: { label: 'Comercial', desc: 'Clientes, leads, presupuestos, pedidos y tarifas', secciones: ['dashboard', 'calendario', 'leads', 'muestras', 'clientes', 'presupuestos', 'pedidos', 'rutas', 'productos', 'tarifas', 'albaranes', 'desarrollo'], color: 'bg-blue-100 text-blue-700' },
+  comercial: { label: 'Comercial', desc: 'Clientes, leads, prospección, presupuestos, pedidos y tarifas', secciones: ['dashboard', 'calendario', 'leads', 'prospeccion', 'muestras', 'clientes', 'presupuestos', 'pedidos', 'rutas', 'productos', 'tarifas', 'albaranes', 'desarrollo'], color: 'bg-blue-100 text-blue-700' },
   produccion: { label: 'Producción', desc: 'Lotes, planificación, albaranes, stock y ambiente', secciones: ['dashboard', 'calendario', 'pedidos', 'rutas', 'productos', 'produccion', 'planificacion', 'albaranes', 'insumos', 'mermas', 'trazabilidad', 'ambiente'], color: 'bg-emerald-100 text-emerald-700' },
   usuario: { label: 'Sin asignar', desc: 'Solo Dashboard y Calendario hasta que un administrador le dé un rol', secciones: ['dashboard', 'calendario'], color: 'bg-neutral-100 text-neutral-600' },
   // V141: cuenta de SOLO LECTURA (Instinct). Lista FIJA: una sección nueva NO se le abre sola (añádela aquí a propósito).
   // Lo que puede leer lo decide la base de datos (SQL V141: lector_habilitar), no esta lista. Nunca ve Ajustes.
-  lector: { label: 'Solo lectura (Instinct)', desc: 'Consulta, busca, descarga y exporta todos los módulos; no puede crear, cambiar, borrar ni enviar nada', secciones: ['dashboard', 'calendario', 'leads', 'muestras', 'clientes', 'presupuestos', 'pedidos', 'rutas', 'productos', 'tarifas', 'facturacion', 'tesoreria', 'gastos', 'proveedores', 'informes', 'rentabilidad', 'contabilidad', 'produccion', 'planificacion', 'albaranes', 'insumos', 'desarrollo', 'mermas', 'trazabilidad', 'ambiente', 'documentos'], color: 'bg-sky-100 text-sky-700' },
+  lector: { label: 'Solo lectura (Instinct)', desc: 'Consulta, busca, descarga y exporta todos los módulos; no puede crear, cambiar, borrar ni enviar nada', secciones: ['dashboard', 'calendario', 'leads', 'prospeccion', 'muestras', 'clientes', 'presupuestos', 'pedidos', 'rutas', 'productos', 'tarifas', 'facturacion', 'tesoreria', 'gastos', 'proveedores', 'informes', 'rentabilidad', 'contabilidad', 'produccion', 'planificacion', 'albaranes', 'insumos', 'desarrollo', 'mermas', 'trazabilidad', 'ambiente', 'documentos'], color: 'bg-sky-100 text-sky-700' }, // V142: + prospección (lector_habilitar en el SQL V142)
 };
 // Secciones que puede ver un perfil: permisos propios (si los tiene) o los de su rol
 const seccionesDePerfil = (perfil) => {
@@ -610,6 +669,7 @@ const origenLeadConfig = {
   email: { label: "Email", color: "bg-sky-100 text-sky-700" },
   redes: { label: "Redes", color: "bg-pink-100 text-pink-700" },
   importado: { label: "Importado", color: "bg-orange-100 text-orange-700" },
+  prospeccion: { label: "Prospección", color: "bg-emerald-100 text-emerald-700" }, // V142: lead creado desde el mapa de prospección
   otro: { label: "Otro", color: "bg-neutral-100 text-neutral-700" },
 };
 
@@ -789,6 +849,7 @@ const Modal = ({ title, children, onClose, size = "max-w-2xl" }) => (
 
 // V111: consejos de uso del ERP en la pantalla de carga (uno al azar, cambia cada 6 s si tarda)
 const CONSEJOS_ERP = [
+  ['🗺️', 'Comercial → Prospección: el mapa con los restaurantes de Madrid. Por defecto enseña los visitados; cambia a «Sin visitar» y pulsa «Ruta por los más cercanos» para salir a patear una zona.'], // V142
   ['🔒', 'Las escrituras, DNI y contratos de Documentos solo se abren con sesión: el enlace que se abre caduca en 1 hora, así que no sirve para compartirlos.'], // V140
   ['🏦', 'En Tesorería tienes arriba la barra del BBVA para sincronizar o subir el extracto, y en «Contabilizar el banco» la conciliación con la 572 mes a mes, los pagos sin factura y un Excel para la asesoría.'], // V137
   ['📌', 'En «Contabilizar el banco», elige la cuenta de un movimiento y pulsa 📌: el ERP recuerda la regla y los parecidos se proponen solos con esa cuenta.'], // V137
@@ -972,6 +1033,452 @@ const MapView = ({ items, type = 'clientes' }) => {
           ))}
         </div>
       </Card>
+    </div>
+  );
+};
+
+// ==================== V142: PROSPECCIÓN (el mapa de Nico) ====================
+// Componentes fuera de MainApp: dentro, cada repintado de MainApp los volvería a montar (el mapa de Leaflet se
+// destruiría y los formularios perderían lo escrito). La lógica pura está en src/prospeccion.js.
+
+// Colores de los puntos (referencia fija para que el mapa no repinte por nada)
+const COLORES_PROSPECCION = Object.fromEntries(Object.entries(ESTADOS_PROSPECCION).map(([k, v]) => [k, v.color]));
+// Resultados de una visita (botones de la ficha). «nota» apunta algo sin cambiar el estado del local.
+const RESULTADOS_VISITA = [
+  { id: 'visitado', label: 'Visitado', emoji: '👋' },
+  { id: 'volver', label: 'Volver', emoji: '🔁' },
+  { id: 'interesado', label: 'Interesado', emoji: '🔥' },
+  { id: 'no_interesa', label: 'No le interesa', emoji: '✋' },
+  { id: 'cliente', label: 'Cliente', emoji: '🤝' },
+  { id: 'descartado', label: 'Descartar', emoji: '🚫' },
+  { id: 'nota', label: 'Nota / llamada', emoji: '📝' },
+];
+const PRECISION_GEO = {
+  portal: '📍 En su portal', calle: '📍 En su calle (sin el portal exacto)', cp: '≈ Aproximado: centro de su código postal',
+  excel: '📍 Punto del Excel', manual: '✋ Puesto a mano', gps: '🛰️ Con el GPS', no_encontrado: '❓ No se encontró la dirección',
+};
+const PLAZOS_SEGUIMIENTO = [['3 días', 3], ['1 semana', 7], ['2 semanas', 14], ['1 mes', 30]];
+// Texto de búsqueda de cada local (se calcula una vez por fila: las filas que no cambian conservan su objeto)
+const textoBusquedaLocal = new WeakMap();
+const textoDeLocal = (l) => {
+  let t = textoBusquedaLocal.get(l);
+  if (t === undefined) {
+    t = normalizarTexto([l.nombre, l.direccion, l.codigo_postal, l.municipio, l.barrio, l.tipo, l.cocina, l.contacto, l.telefono, l.notas].filter(Boolean).join(' '));
+    textoBusquedaLocal.set(l, t);
+  }
+  return t;
+};
+// Días desde hoy hasta una fecha yyyy-mm-dd (negativo = ya pasó)
+const diasHastaFecha = (f) => {
+  if (!f) return null;
+  const [a, m, d] = String(f).slice(0, 10).split('-').map(Number);
+  const hoy = new Date();
+  return Math.round((new Date(a, m - 1, d) - new Date(hoy.getFullYear(), hoy.getMonth(), hoy.getDate())) / 86400000);
+};
+const textoCuando = (f) => {
+  const n = diasHastaFecha(f);
+  if (n === null) return '';
+  if (n === 0) return 'hoy';
+  if (n === 1) return 'mañana';
+  if (n === -1) return 'ayer';
+  if (n < 0) return `hace ${-n} días`;
+  if (n < 7) return `en ${n} días`;
+  return formatDateShort(f);
+};
+const haceCuanto = (ts) => {
+  if (!ts) return '';
+  // por días del calendario (una visita de ayer por la tarde es «ayer» aunque no hayan pasado 24 h)
+  const d = new Date(ts), h = new Date();
+  const dias = Math.round((new Date(h.getFullYear(), h.getMonth(), h.getDate()) - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
+  return dias <= 0 ? 'hoy' : dias === 1 ? 'ayer' : dias < 30 ? `hace ${dias} días` : formatDate(ts);
+};
+const esperarMs = (ms) => new Promise(r => setTimeout(r, ms));
+// CartoCiudad (IGN): JSON o null si no hay resultado; lanza error si el servicio falla (para reintentar)
+const pedirCartoCiudad = async (url) => {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const t = ctrl ? setTimeout(() => ctrl.abort(), 12000) : null;
+  try {
+    const r = await fetch(url, ctrl ? { signal: ctrl.signal } : undefined);
+    if (r.status === 429 || r.status >= 500) throw new Error(`CartoCiudad respondió ${r.status}`);
+    if (!r.ok) return null;
+    const txt = await r.text();
+    if (!txt) return null;
+    try { return JSON.parse(txt); } catch { return null; }
+  } finally { if (t) clearTimeout(t); }
+};
+const chipProsp = (activo, extra = '') => `px-2.5 py-1 rounded-full border text-xs font-semibold whitespace-nowrap transition-colors ${activo ? 'bg-orange-500 border-orange-500 text-white' : 'bg-white border-neutral-300 text-neutral-700 hover:bg-neutral-50'} ${extra}`;
+
+// Si el mapa (Leaflet se descarga al abrir la sección) no carga, se avisa en vez de dejar la pantalla en blanco
+class ErrorMapa extends React.Component {
+  constructor(props) { super(props); this.state = { error: null }; }
+  static getDerivedStateFromError(error) { return { error }; }
+  componentDidCatch(error) { console.error('Mapa de prospección:', error); }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="h-full min-h-[260px] rounded-2xl border border-amber-300 bg-amber-50 p-6 flex flex-col items-center justify-center text-center gap-3">
+        <p className="font-bold text-amber-800">⚠️ No se ha podido cargar el mapa</p>
+        <p className="text-sm text-amber-800">Suele ser la conexión o una versión nueva del ERP. La lista, las zonas y el seguimiento funcionan igual.</p>
+        <button onClick={() => window.location.reload()} className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-semibold">Recargar</button>
+      </div>
+    );
+  }
+}
+
+// Ficha de un local: datos, enlaces (llamar, cómo llegar…), prioridad, lead/cliente, apuntar visita e historial
+const FichaLocalProspeccion = ({ local, visitas = [], esLector, distancia, lead, cliente, onGuardarVisita, onCerrar, onEditar, onMoverPunto, onCrearLead, onVerLead, onHacerCliente, onVerCliente, onPrioridad, onBorrarVisita, onVerEnMapa = null }) => {
+  const [resultado, setResultado] = useState(null);
+  const [contacto, setContacto] = useState('');
+  const [notas, setNotas] = useState('');
+  const [muestra, setMuestra] = useState(false);
+  const [proxima, setProxima] = useState('');
+  const [guardando, setGuardando] = useState(false);
+  if (!local) return null;
+  const est = ESTADOS_PROSPECCION[estadoLocalProsp(local)];
+  const tel = String(local.telefono || '').replace(/[^\d+]/g, '');
+  const movil = tel.replace(/^(\+34|0034)/, '');
+  const elegir = (r) => {
+    setResultado(r === resultado ? null : r);
+    setProxima(DIAS_SEGUIMIENTO[r] ? fechaDentroDe(DIAS_SEGUIMIENTO[r]) : '');
+  };
+  const guardar = async () => {
+    if (!resultado) return;
+    if (resultado === 'nota' && !notas.trim()) { alert('Escribe la nota (qué has hablado, por dónde ha sido…).'); return; }
+    setGuardando(true);
+    const ok = await onGuardarVisita({ resultado, contacto: contacto.trim() || null, notas: notas.trim() || null, muestra: resultado !== 'nota' && muestra, proxima_fecha: proxima || null });
+    setGuardando(false);
+    if (ok) { setResultado(null); setContacto(''); setNotas(''); setMuestra(false); setProxima(''); }
+  };
+  const enlace = 'px-2.5 py-1.5 rounded-xl border border-neutral-200 bg-white hover:bg-neutral-50 text-xs font-semibold text-neutral-700 flex items-center gap-1.5';
+  return (
+    <div className="space-y-3" data-rf-no>
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <p className="font-black text-lg text-neutral-900 leading-tight">{local.nombre}</p>
+          <div className="flex flex-wrap items-center gap-1.5 mt-1">
+            <span className={`px-2 py-0.5 rounded-full text-xs font-bold ${est.badge}`}>{est.emoji} {est.label}</span>
+            {distancia != null && isFinite(distancia) && <span className="text-xs font-semibold text-blue-700">🚶 a {textoDistancia(distancia)}</span>}
+            {local.visitas > 0 && <span className="text-xs text-neutral-600">· {local.visitas} visita{local.visitas === 1 ? '' : 's'}, la última {haceCuanto(local.ultima_visita)}</span>}
+          </div>
+        </div>
+        <button onClick={onCerrar} className="p-1.5 rounded-lg hover:bg-neutral-100 shrink-0" title="Cerrar"><X size={18} /></button>
+      </div>
+
+      <div className="text-sm text-neutral-700 space-y-0.5">
+        {local.direccion && <p>📍 {local.direccion}{local.codigo_postal ? `, ${local.codigo_postal}` : ''}{local.municipio ? ` ${local.municipio}` : ''}</p>}
+        {(local.tipo || local.cocina || local.precio) && <p>🍽️ {[local.tipo, local.cocina, local.precio].filter(Boolean).join(' · ')}</p>}
+        {local.rating != null && <p>⭐ {String(local.rating).replace('.', ',')}{local.num_resenas ? ` (${local.num_resenas} reseñas)` : ''}</p>}
+        {local.contacto && <p>👤 {local.contacto}</p>}
+        {local.proxima_accion && ESTADOS_ABIERTOS.includes(estadoLocalProsp(local)) && (
+          <p className={diasHastaFecha(local.proxima_accion) <= 0 ? 'text-red-700 font-semibold' : 'text-amber-700 font-semibold'}>📅 Próximo paso {textoCuando(local.proxima_accion)}{local.proxima_accion_nota ? `: ${local.proxima_accion_nota}` : ''}</p>
+        )}
+        {local.notas && <p className="whitespace-pre-line">📝 {local.notas}</p>}
+        <p className="text-xs text-neutral-500">{local.lat != null ? PRECISION_GEO[local.geo_precision] || '📍 En el mapa' : local.geo_intentado_at ? PRECISION_GEO.no_encontrado : 'Todavía sin situar en el mapa'}</p>
+      </div>
+
+      <div className="flex flex-wrap gap-1.5">
+        {tel && <a href={`tel:${tel}`} className={enlace}><Phone size={13} /> Llamar</a>}
+        {/^[67]\d{8}$/.test(movil) && <a href={`https://wa.me/34${movil}`} target="_blank" rel="noopener noreferrer" className={enlace}>💬 WhatsApp</a>}
+        {onVerEnMapa && local.lat != null && <button onClick={onVerEnMapa} className={enlace}>🗺️ En el mapa</button>}
+        <a href={comoLlegar(local)} target="_blank" rel="noopener noreferrer" className={enlace}><Navigation size={13} /> Cómo llegar</a>
+        <a href={verEnGoogleMaps(local)} target="_blank" rel="noopener noreferrer" className={enlace}><MapPin size={13} /> Google Maps</a>
+        {local.web && <a href={local.web} target="_blank" rel="noopener noreferrer" className={enlace}><Globe size={13} /> Web</a>}
+        {local.email && <a href={`mailto:${local.email}`} className={enlace}><Mail size={13} /> Email</a>}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs font-semibold text-neutral-600">Prioridad</span>
+        {[1, 2, 3].map(n => (
+          <button key={n} disabled={esLector} onClick={() => onPrioridad((local.prioridad || 0) === n ? 0 : n)} className={`text-xl leading-none ${n <= (local.prioridad || 0) ? 'text-amber-500' : 'text-neutral-300'} ${esLector ? '' : 'hover:scale-110'}`} title={`${n} estrella${n > 1 ? 's' : ''}`}>★</button>
+        ))}
+      </div>
+
+      <div className="flex flex-wrap gap-1.5">
+        {lead ? (
+          <button onClick={onVerLead} className="px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-800">🎯 Lead: {estadoLeadConfig[lead.estado]?.label || lead.estado} · ver seguimiento</button>
+        ) : !esLector && (
+          <button onClick={onCrearLead} className="px-2.5 py-1.5 rounded-xl bg-white border border-neutral-300 text-xs font-semibold text-neutral-700 hover:bg-neutral-50">🎯 Pasar a leads</button>
+        )}
+        {cliente ? (
+          <button onClick={onVerCliente} className="px-2.5 py-1.5 rounded-xl bg-green-50 border border-green-200 text-xs font-semibold text-green-800">🤝 Cliente: {cliente.nombre} · ver ficha</button>
+        ) : !esLector && (
+          <button onClick={() => onHacerCliente({})} className="px-2.5 py-1.5 rounded-xl bg-white border border-neutral-300 text-xs font-semibold text-neutral-700 hover:bg-neutral-50">🤝 Hacer cliente</button>
+        )}
+      </div>
+
+      {!esLector && (
+        <div className="p-3 rounded-2xl bg-neutral-50 border border-neutral-200">
+          <p className="text-xs font-bold uppercase tracking-wide text-neutral-600 mb-2">Apuntar visita</p>
+          <div className="grid grid-cols-4 gap-1.5">
+            {RESULTADOS_VISITA.map(r => (
+              <button key={r.id} onClick={() => elegir(r.id)} className={`px-1 py-2 rounded-xl border text-[11px] font-semibold flex flex-col items-center gap-0.5 leading-tight text-center ${resultado === r.id ? 'border-orange-500 bg-orange-50 text-orange-700' : 'border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-100'}`}>
+                <span className="text-lg leading-none">{r.emoji}</span>{r.label}
+              </button>
+            ))}
+          </div>
+          {resultado === 'cliente' && !local.cliente_id ? (
+            <div className="mt-2 space-y-2">
+              <p className="text-sm text-green-800">Rellena su ficha de cliente: al guardarla queda apuntada la visita y el local pasa a cliente.</p>
+              <textarea value={notas} onChange={e => setNotas(e.target.value)} rows={2} placeholder="Notas de la visita (opcional)" className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm bg-white" />
+              <Button size="sm" variant="success" className="w-full" onClick={() => onHacerCliente({ contacto: contacto.trim() || null, notas: notas.trim() || null })}>🤝 Crear la ficha de cliente</Button>
+            </div>
+          ) : resultado && (
+            <div className="mt-2 space-y-2">
+              <input value={contacto} onChange={e => setContacto(e.target.value)} placeholder="Con quién he hablado (nombre y cargo)" className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm bg-white" />
+              <textarea value={notas} onChange={e => setNotas(e.target.value)} rows={3} placeholder={resultado === 'nota' ? 'La nota: llamada, WhatsApp, qué ha dicho…' : 'Qué ha dicho, qué le interesa, qué variedades, cuándo volver…'} className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm bg-white" />
+              {resultado !== 'nota' && (
+                <label className="flex items-center gap-2 text-sm text-neutral-700"><input type="checkbox" checked={muestra} onChange={e => setMuestra(e.target.checked)} className="w-4 h-4 accent-orange-500" /> 🎁 Le he dejado muestra</label>
+              )}
+              {!['no_interesa', 'descartado'].includes(resultado) && (
+                <div>
+                  <p className="text-xs font-semibold text-neutral-700 mb-1">Próximo paso{resultado === 'nota' ? ' (sin fecha se queda el que tenía)' : ''}</p>
+                  <div className="flex flex-wrap gap-1.5 items-center">
+                    {PLAZOS_SEGUIMIENTO.map(([t, n]) => <button key={n} onClick={() => setProxima(fechaDentroDe(n))} className={chipProsp(proxima === fechaDentroDe(n))}>{t}</button>)}
+                    <button onClick={() => setProxima('')} className={chipProsp(!proxima)}>Sin fecha</button>
+                    <input type="date" value={proxima} onChange={e => setProxima(e.target.value)} className="px-2 py-1 rounded-lg border border-neutral-300 text-xs bg-white" />
+                  </div>
+                </div>
+              )}
+              <div className="flex gap-2 pt-1">
+                <Button variant="secondary" size="sm" onClick={() => setResultado(null)}>Cancelar</Button>
+                <Button size="sm" className="flex-1" onClick={guardar} disabled={guardando}>{guardando ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} Guardar</Button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {visitas.length > 0 && (
+        <div>
+          <p className="text-xs font-bold uppercase tracking-wide text-neutral-600 mb-1.5">Historial ({visitas.length})</p>
+          <div className="space-y-1.5">
+            {visitas.map(v => {
+              const r = RESULTADOS_VISITA.find(x => x.id === v.resultado);
+              return (
+                <div key={v.id} className="p-2.5 rounded-xl bg-white border border-neutral-200 text-sm">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-neutral-800">{r?.emoji} {r?.label || v.resultado}{v.muestra ? ' · 🎁 muestra' : ''}</span>
+                    <span className="text-xs text-neutral-600 whitespace-nowrap">{formatDate(v.fecha)}{v.hecho_por ? ` · ${v.hecho_por}` : ''}</span>
+                  </div>
+                  {v.contacto && <p className="text-xs text-neutral-700 mt-0.5">👤 {v.contacto}</p>}
+                  {v.notas && <p className="text-xs text-neutral-700 mt-0.5 whitespace-pre-line">{v.notas}</p>}
+                  <div className="flex items-center justify-between gap-2">
+                    {v.proxima_fecha ? <p className="text-xs text-amber-700 mt-0.5">📅 Volver el {formatDate(v.proxima_fecha)}</p> : <span />}
+                    {!esLector && <button onClick={() => onBorrarVisita(v)} className="text-[11px] text-neutral-500 hover:text-red-600 mt-0.5" title="Borrar esta visita (si se apuntó por error)">Borrar</button>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {!esLector && (
+        <div className="flex flex-wrap gap-2 pt-1 border-t border-neutral-100">
+          <Button variant="ghost" size="sm" onClick={onEditar}><Edit2 size={14} /> Editar datos</Button>
+          <Button variant="ghost" size="sm" onClick={onMoverPunto}><MapPin size={14} /> {local.lat != null ? 'Mover el punto' : 'Ponerlo en el mapa'}</Button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// Alta o edición de un local (con «Buscar la dirección» en CartoCiudad)
+const LocalProspeccionForm = ({ local, onGuardar, onCancelar }) => {
+  const nuevo = !local?.id;
+  const [f, setF] = useState(() => ({
+    nombre: '', direccion: '', codigo_postal: '', municipio: 'Madrid', barrio: '', telefono: '', email: '', web: '',
+    tipo: '', cocina: '', precio: '', contacto: '', notas: '', google_maps_url: '', lat: null, lng: null, geo_precision: null,
+    ...(local || {}),
+  }));
+  const [buscando, setBuscando] = useState(false);
+  const [aviso, setAviso] = useState('');
+  const [guardando, setGuardando] = useState(false);
+  const set = (k) => (e) => setF(x => ({ ...x, [k]: e.target.value }));
+  const direccionCambiada = !local?.id || (f.direccion || '') !== (local.direccion || '') || (f.codigo_postal || '') !== (local.codigo_postal || '');
+  const buscar = async () => {
+    if (!f.direccion?.trim() && !f.codigo_postal?.trim()) { setAviso('Escribe la dirección o el código postal.'); return null; }
+    setBuscando(true); setAviso('');
+    try {
+      const r = await geocodificarLocal({ ...f, id: local?.id || Date.now() % 100000 }, { pedir: pedirCartoCiudad });
+      if (r.lat == null) { setAviso('❓ No encuentro esa dirección. Revisa la calle y el número, o ponlo luego a mano en el mapa.'); return r; }
+      setF(x => ({ ...x, lat: r.lat, lng: r.lng, geo_precision: r.geo_precision, codigo_postal: x.codigo_postal || r.codigo_postal || '' }));
+      setAviso(PRECISION_GEO[r.geo_precision] || 'Encontrado');
+      return r;
+    } catch (e) {
+      setAviso('❌ El buscador del IGN no responde ahora: ' + e.message);
+      return null;
+    } finally { setBuscando(false); }
+  };
+  const guardar = async () => {
+    if (!f.nombre?.trim() || f.nombre.trim().length < 2) { alert('Pon el nombre del local.'); return; }
+    setGuardando(true);
+    let datos = { ...f };
+    // Dirección nueva o cambiada y el punto no se ha puesto a mano: se busca antes de guardar
+    if (direccionCambiada && !['manual', 'gps'].includes(datos.geo_precision) && (datos.direccion?.trim() || datos.codigo_postal?.trim())) {
+      const mismoPunto = local?.id && datos.lat === local.lat && datos.lng === local.lng;
+      if (datos.lat == null || mismoPunto) {
+        const r = await buscar();
+        if (r && r.lat != null) datos = { ...datos, lat: r.lat, lng: r.lng, geo_precision: r.geo_precision, codigo_postal: datos.codigo_postal || r.codigo_postal || '' };
+        else if (r) datos = { ...datos, lat: null, lng: null, geo_precision: 'no_encontrado' };
+      }
+    }
+    const ok = await onGuardar(datos);
+    setGuardando(false);
+    if (ok === false) return;
+  };
+  const campo = 'w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm bg-white';
+  return (
+    <div className="space-y-3" data-rf-no>
+      <div><label className="block text-xs font-semibold text-neutral-700 mb-1">Nombre *</label><input value={f.nombre} onChange={set('nombre')} className={campo} autoFocus={nuevo} /></div>
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        <div className="sm:col-span-2"><label className="block text-xs font-semibold text-neutral-700 mb-1">Dirección</label><input value={f.direccion || ''} onChange={set('direccion')} placeholder="Calle Ponzano 12" className={campo} /></div>
+        <div><label className="block text-xs font-semibold text-neutral-700 mb-1">Código postal</label><input value={f.codigo_postal || ''} onChange={set('codigo_postal')} inputMode="numeric" maxLength={5} className={campo} /></div>
+      </div>
+      <div className="grid grid-cols-2 gap-2">
+        <div><label className="block text-xs font-semibold text-neutral-700 mb-1">Municipio</label><input value={f.municipio || ''} onChange={set('municipio')} className={campo} /></div>
+        <div><label className="block text-xs font-semibold text-neutral-700 mb-1">Barrio</label><input value={f.barrio || ''} onChange={set('barrio')} className={campo} /></div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="secondary" size="sm" onClick={buscar} disabled={buscando}>{buscando ? <Loader2 size={14} className="animate-spin" /> : <Search size={14} />} Buscar la dirección en el mapa</Button>
+        {aviso ? <span className="text-xs font-semibold text-neutral-700">{aviso}</span> : f.lat != null && <span className="text-xs font-semibold text-neutral-700">{PRECISION_GEO[f.geo_precision] || '📍 En el mapa'}</span>}
+      </div>
+      <div className="grid grid-cols-2 gap-2">
+        <div><label className="block text-xs font-semibold text-neutral-700 mb-1">Teléfono</label><input value={f.telefono || ''} onChange={set('telefono')} inputMode="tel" className={campo} /></div>
+        <div><label className="block text-xs font-semibold text-neutral-700 mb-1">Email</label><input value={f.email || ''} onChange={set('email')} inputMode="email" className={campo} /></div>
+      </div>
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+        <div><label className="block text-xs font-semibold text-neutral-700 mb-1">Tipo</label><input value={f.tipo || ''} onChange={set('tipo')} placeholder="Restaurante, bar, hotel…" className={campo} /></div>
+        <div><label className="block text-xs font-semibold text-neutral-700 mb-1">Cocina</label><input value={f.cocina || ''} onChange={set('cocina')} placeholder="Japonesa, mediterránea…" className={campo} /></div>
+        <div><label className="block text-xs font-semibold text-neutral-700 mb-1">Precio</label><input value={f.precio || ''} onChange={set('precio')} placeholder="€€" className={campo} /></div>
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <div><label className="block text-xs font-semibold text-neutral-700 mb-1">Contacto (encargado, chef…)</label><input value={f.contacto || ''} onChange={set('contacto')} className={campo} /></div>
+        <div><label className="block text-xs font-semibold text-neutral-700 mb-1">Web</label><input value={f.web || ''} onChange={set('web')} className={campo} /></div>
+      </div>
+      <div><label className="block text-xs font-semibold text-neutral-700 mb-1">Notas</label><textarea value={f.notas || ''} onChange={set('notas')} rows={3} className={campo} /></div>
+      <div className="flex justify-end gap-2 pt-2 border-t border-neutral-100">
+        <Button variant="secondary" onClick={onCancelar}>Cancelar</Button>
+        <Button onClick={guardar} disabled={guardando}>{guardando ? <Loader2 size={16} className="animate-spin" /> : <Check size={16} />} {nuevo ? 'Añadir local' : 'Guardar'}</Button>
+      </div>
+    </div>
+  );
+};
+
+// Importar el listado largo (Excel o CSV): elige la hoja, reconoce las columnas y enseña qué entrará
+const ImportadorProspeccion = ({ clavesExistentes, onImportar, onCancelar, crm }) => {
+  const [archivo, setArchivo] = useState('');
+  const [hojas, setHojas] = useState([]);
+  const [hoja, setHoja] = useState(0);
+  const [mapa, setMapa] = useState({});
+  const [leyendo, setLeyendo] = useState(false);
+  const [importando, setImportando] = useState(false);
+  const [error, setError] = useState('');
+  const [verColumnas, setVerColumnas] = useState(false);
+  const leer = async (file) => {
+    if (!file) return;
+    setLeyendo(true); setError(''); setHojas([]);
+    try {
+      await cargarXLSX();
+      const wb = XLSX.read(await file.arrayBuffer(), { type: 'array', codepage: 65001 });
+      const lista = wb.SheetNames.map(nombre => {
+        const matriz = XLSX.utils.sheet_to_json(wb.Sheets[nombre], { header: 1, raw: true, defval: null, blankrows: false });
+        return { nombre, info: leerHoja(matriz) };
+      }).filter(h => h.info.filaCabecera >= 0);
+      if (!lista.length) throw new Error('No encuentro la columna con el nombre del local (Nombre, Restaurante, Local, Establecimiento…) en las primeras filas de ninguna hoja.');
+      const mejor = lista.reduce((m, h, i) => (h.info.filas.length > lista[m].info.filas.length ? i : m), 0);
+      setArchivo(file.name); setHojas(lista); setHoja(mejor); setMapa(lista[mejor].info.mapa);
+      setVerColumnas(lista[mejor].info.mapa.direccion === undefined && lista[mejor].info.mapa.codigo_postal === undefined);
+    } catch (e) {
+      setError(e.message || String(e));
+    } finally { setLeyendo(false); }
+  };
+  const actual = hojas[hoja];
+  const resumen = useMemo(() => (actual ? prepararImportacion(actual.info.filas, mapa, clavesExistentes) : null), [actual, mapa, clavesExistentes]);
+  const elegirHoja = (i) => { setHoja(i); setMapa(hojas[i].info.mapa); };
+  const importar = async () => {
+    if (!resumen?.nuevos.length) return;
+    setImportando(true);
+    const ok = await onImportar({ nuevos: resumen.nuevos, archivo });
+    setImportando(false);
+    if (ok === false) return;
+  };
+  const sel = 'w-full px-2 py-1.5 rounded-lg border border-neutral-300 text-xs bg-white';
+  return (
+    <div className="space-y-4" data-rf-no>
+      <div className="p-3 rounded-2xl border-2 border-dashed border-orange-300 bg-orange-50">
+        <p className="text-sm font-semibold text-neutral-800 mb-2">Excel o CSV con los bares y restaurantes (una fila por local)</p>
+        <p className="text-xs text-neutral-700 mb-2">Basta con el nombre y la dirección o el código postal. Si trae teléfono, tipo, cocina, valoración o enlace de Google Maps, también se guardan. Lo que ya esté en el ERP no se repite.</p>
+        <label className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white font-semibold text-sm cursor-pointer">
+          {leyendo ? <Loader2 size={16} className="animate-spin" /> : <Upload size={16} />} {archivo ? 'Elegir otro archivo' : 'Elegir archivo'}
+          <input type="file" accept=".xlsx,.xls,.csv,.ods" className="hidden" onChange={e => { leer(e.target.files?.[0]); e.target.value = ''; }} />
+        </label>
+        {archivo && <span className="ml-2 text-sm font-semibold text-neutral-800">{archivo}</span>}
+        {error && <p className="mt-2 text-sm font-semibold text-red-700">❌ {error}</p>}
+      </div>
+
+      {actual && resumen && (
+        <>
+          {hojas.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs font-semibold text-neutral-700">Hoja:</span>
+              {hojas.map((h, i) => <button key={h.nombre} onClick={() => elegirHoja(i)} className={chipProsp(i === hoja)}>{h.nombre} ({h.info.filas.length})</button>)}
+            </div>
+          )}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div className="p-3 rounded-xl bg-green-50 border border-green-200"><p className="text-2xl font-black text-green-700">{resumen.nuevos.length.toLocaleString('es-ES')}</p><p className="text-xs font-semibold text-green-800">locales nuevos</p></div>
+            <div className="p-3 rounded-xl bg-neutral-50 border border-neutral-200"><p className="text-2xl font-black text-neutral-700">{resumen.yaEstaban.toLocaleString('es-ES')}</p><p className="text-xs font-semibold text-neutral-700">ya estaban en el ERP</p></div>
+            <div className="p-3 rounded-xl bg-neutral-50 border border-neutral-200"><p className="text-2xl font-black text-neutral-700">{resumen.repetidosArchivo.toLocaleString('es-ES')}</p><p className="text-xs font-semibold text-neutral-700">repetidos en el archivo</p></div>
+            <div className="p-3 rounded-xl bg-neutral-50 border border-neutral-200"><p className="text-2xl font-black text-neutral-700">{resumen.sinNombre.toLocaleString('es-ES')}</p><p className="text-xs font-semibold text-neutral-700">filas sin nombre</p></div>
+          </div>
+          <p className="text-sm text-neutral-700">De los nuevos, {resumen.conCP.toLocaleString('es-ES')} traen código postal y {resumen.conCoordenadas.toLocaleString('es-ES')} ya traen coordenadas. Los demás se sitúan en el mapa solos después de importar (unos minutos; deja esta pestaña abierta).</p>
+
+          {mapa.direccion === undefined && mapa.codigo_postal === undefined && (
+            <p className="text-sm font-semibold text-amber-800">⚠️ No encuentro la columna de la dirección ni la del código postal: elígelas abajo o no se podrán situar en el mapa.</p>
+          )}
+          <div className="rounded-xl border border-neutral-200 bg-white">
+            <button type="button" onClick={() => setVerColumnas(v => !v)} className="w-full text-left px-3 py-2 text-sm font-semibold text-neutral-800 flex items-center justify-between gap-2">
+              <span>Columnas reconocidas ({Object.keys(mapa).length}) · cámbialas si alguna no cuadra</span><ChevronDown size={16} className={verColumnas ? 'rotate-180' : ''} />
+            </button>
+            {verColumnas && <div className="p-3 pt-0 grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {CAMPOS_IMPORTACION.map(({ campo, label }) => (
+                <label key={campo} className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-neutral-700 w-36 shrink-0">{label}</span>
+                  <select value={mapa[campo] ?? ''} onChange={e => setMapa(m => { const n = { ...m }; if (e.target.value === '') delete n[campo]; else n[campo] = Number(e.target.value); return n; })} className={sel}>
+                    <option value="">— no está —</option>
+                    {actual.info.cabeceras.map((c, i) => c ? <option key={i} value={i}>{c}</option> : null)}
+                  </select>
+                </label>
+              ))}
+            </div>}
+          </div>
+
+          {resumen.nuevos.length > 0 && (
+            <div className="overflow-x-auto rounded-xl border border-neutral-200">
+              <table className="w-full text-xs" data-rf-no>
+                <thead className="bg-neutral-50 text-neutral-700"><tr><th className="text-left p-2">Nombre</th><th className="text-left p-2">Dirección</th><th className="text-left p-2">CP</th><th className="text-left p-2">Tipo</th><th className="text-left p-2">Teléfono</th></tr></thead>
+                <tbody>
+                  {resumen.nuevos.slice(0, 8).map(l => (
+                    <tr key={l.clave} className="border-t border-neutral-100"><td className="p-2 font-semibold">{l.nombre}</td><td className="p-2">{l.direccion}</td><td className="p-2">{l.codigo_postal}</td><td className="p-2">{[l.tipo, l.cocina].filter(Boolean).join(' · ')}</td><td className="p-2">{l.telefono}</td></tr>
+                  ))}
+                </tbody>
+              </table>
+              {resumen.nuevos.length > 8 && <p className="p-2 text-xs text-neutral-600 border-t border-neutral-100">… y {(resumen.nuevos.length - 8).toLocaleString('es-ES')} más</p>}
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" onClick={onCancelar}>Cancelar</Button>
+            <Button onClick={importar} disabled={importando || !resumen.nuevos.length}>{importando ? <Loader2 size={16} className="animate-spin" /> : <Upload size={16} />} Importar {resumen.nuevos.length.toLocaleString('es-ES')} locales</Button>
+          </div>
+        </>
+      )}
+
+      {crm && crm.pendientes > 0 && !actual && (
+        <div className="p-3 rounded-2xl border border-emerald-200 bg-emerald-50 flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm text-emerald-900"><strong>{crm.pendientes}</strong> clientes y leads de restaurantes del CRM todavía no están en el mapa.</p>
+          <Button size="sm" variant="success" onClick={crm.traer} disabled={crm.trayendo}>{crm.trayendo ? <Loader2 size={14} className="animate-spin" /> : <MapPin size={14} />} Traerlos al mapa</Button>
+        </div>
+      )}
     </div>
   );
 };
@@ -3882,6 +4389,848 @@ const MainApp = () => {
     eventos.forEach(ev => document.addEventListener(ev, apuntarActividad, { passive: true }));
     return () => eventos.forEach(ev => document.removeEventListener(ev, apuntarActividad));
   }, [currentUser?.id, esLector]);
+
+  // ==================== V142: PROSPECCIÓN (el mapa de Nico) ====================
+  // El listado largo de bares y restaurantes («identificados»), el mapa con el switch Visitados / Sin visitar /
+  // Todos, las visitas con su seguimiento, la cobertura por código postal y el paso a lead o cliente.
+  // Las dos tablas se leen al abrir la sección por primera vez y luego se quedan al día fila a fila.
+  const [prospVisto, setProspVisto] = useState(false);
+  const prospActiva = prospVisto || activeSection === 'prospeccion';
+  useEffect(() => { if (activeSection === 'prospeccion') setProspVisto(true); }, [activeSection]);
+  const { data: prospLocalesData, setData: setProspLocales, loading: prospCargando, error: prospErrorLocales, refetch: refetchProspLocales } = useRealtime('prospeccion_locales', { activa: prospActiva, incremental: true });
+  const { data: prospVisitasData, setData: setProspVisitas, error: prospErrorVisitas } = useRealtime('prospeccion_visitas', { activa: prospActiva, incremental: true });
+  const prospLocales = prospLocalesData || [];
+  const prospVisitas = prospVisitasData || [];
+  const faltaTablaProsp = (e) => !!e && (e.code === '42P01' || e.code === 'PGRST205' || /does not exist|schema cache|Could not find the table/i.test(e.message || ''));
+  const prospFaltaSQL = faltaTablaProsp(prospErrorLocales) || faltaTablaProsp(prospErrorVisitas);
+  const [prospTab, setProspTab] = useState('mapa'); // mapa | lista | zonas | seguimiento
+  const [prospVer, setProspVerEstado] = useState(() => { try { return localStorage.getItem('rf_prosp_ver') || 'visitados'; } catch { return 'visitados'; } });
+  const [prospEstados, setProspEstados] = useState([]); // dentro del switch, solo estos estados (vacío = todos)
+  const setProspVer = (v) => { setProspVerEstado(v); setProspEstados([]); try { localStorage.setItem('rf_prosp_ver', v); } catch { /* sin almacenamiento */ } };
+  const [prospBuscar, setProspBuscar] = useState('');
+  const prospBuscarT = useRef(null);
+  const [prospCP, setProspCP] = useState('');
+  const [prospTipo, setProspTipo] = useState('');
+  const [prospSinPunto, setProspSinPunto] = useState(false);
+  const [prospFiltrosMovil, setProspFiltrosMovil] = useState(false); // V142: en el móvil, CP, tipo y estados van plegados (el mapa queda arriba)
+  const [prospSel, setProspSel] = useState(null);
+  const [prospPos, setProspPos] = useState(null);
+  const prospGpsRef = useRef(null);
+  const [prospModo, setProspModo] = useState(null); // null | 'nuevo' | 'mover': el próximo toque en el mapa elige el punto
+  const [prospVista, setProspVista] = useState(null);
+  const [prospOrden, setProspOrden] = useState('nombre');
+  const [prospLimite, setProspLimite] = useState(100);
+  const [prospImportar, setProspImportar] = useState(false);
+  const [prospEditar, setProspEditar] = useState(null); // local a editar, o uno nuevo sin id
+  const [prospClienteDe, setProspClienteDe] = useState(null); // { local, extra, prefill }: alta de cliente desde un local
+  const [prospGeo, setProspGeo] = useState(null); // progreso de «situar en el mapa»
+  const prospGeoRef = useRef({ parar: false, corriendo: false });
+  const [prospBadge, setProspBadge] = useState(0);
+  const [prospTrayendo, setProspTrayendo] = useState(false);
+
+  // Quién apunta la visita: el socio de su perfil (Nico, Peri, Guzmán) o su nombre
+  const prospQuien = () => {
+    const p = currentUserProfile || userProfile;
+    return SOCIOS.find(s => s.id === p?.socio)?.nombre || p?.nombre || String(currentUser?.email || user?.email || '').split('@')[0] || null;
+  };
+  const prospParchear = (setter, filas, tipo = 'UPDATE') => setter(prev => aplicarAvisosRealtime(prev, filas.filter(Boolean).map(f => (tipo === 'DELETE' ? { eventType: 'DELETE', old: { id: f.id } } : { eventType: tipo, new: f }))));
+
+  // Contador del menú («Hoy toca») sin descargar el listado: una consulta que solo cuenta
+  useEffect(() => {
+    if (!currentUser?.id || prospVisto) return;
+    let vivo = true;
+    (async () => {
+      try {
+        const { count, error } = await supabase.from('prospeccion_locales').select('id', { count: 'exact', head: true })
+          .lte('proxima_accion', fechaDentroDe(0)).in('estado', ESTADOS_ABIERTOS);
+        if (vivo && !error) setProspBadge(count || 0);
+      } catch { /* sin la tabla todavía (SQL V142) */ }
+    })();
+    return () => { vivo = false; };
+  }, [currentUser?.id]);
+
+  const prospFiltrados = useMemo(() => {
+    if (!prospActiva) return [];
+    const palabras = normalizarTexto(prospBuscar).split(' ').filter(Boolean);
+    return prospLocales.filter(l => {
+      if (prospCP && String(l.codigo_postal || '') !== prospCP) return false;
+      if (prospTipo && (l.tipo || '') !== prospTipo) return false;
+      if (prospSinPunto && l.lat != null) return false;
+      if (palabras.length) { const t = textoDeLocal(l); if (!palabras.every(p => t.includes(p))) return false; }
+      return true;
+    });
+  }, [prospActiva, prospLocales, prospBuscar, prospCP, prospTipo, prospSinPunto]);
+  // Lo que se ve: el switch (visitados por defecto) y, dentro, los estados marcados
+  const prospVisibles = useMemo(() => prospFiltrados.filter(l => {
+    const e = estadoLocalProsp(l);
+    if (prospVer === 'visitados' && e === 'pendiente') return false;
+    if (prospVer === 'pendientes' && e !== 'pendiente') return false;
+    return !prospEstados.length || prospEstados.includes(e);
+  }), [prospFiltrados, prospVer, prospEstados]);
+  const prospPorId = useMemo(() => { const m = new globalThis.Map(); for (const l of prospLocales) m.set(l.id, l); return m; }, [prospLocales]);
+  const prospVisitasDe = useMemo(() => {
+    const m = {};
+    for (const v of prospVisitas) (m[v.local_id] = m[v.local_id] || []).push(v);
+    for (const k in m) m[k].sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)) || b.id - a.id);
+    return m;
+  }, [prospVisitas]);
+  const prospClaves = useMemo(() => new Set(prospLocales.map(l => l.clave)), [prospLocales]);
+  const prospTipos = useMemo(() => {
+    const c = {};
+    for (const l of prospLocales) if (l.tipo) c[l.tipo] = (c[l.tipo] || 0) + 1;
+    return Object.entries(c).sort((a, b) => b[1] - a[1]).slice(0, 60);
+  }, [prospLocales]);
+  const prospCuentas = useMemo(() => {
+    const c = { total: prospLocales.length, porEstado: {}, sinPunto: 0, porSituar: 0, aprox: 0 };
+    for (const l of prospLocales) {
+      const e = estadoLocalProsp(l);
+      c.porEstado[e] = (c.porEstado[e] || 0) + 1;
+      if (l.lat == null) { c.sinPunto++; if (!l.geo_intentado_at) c.porSituar++; } else if (l.geo_precision === 'cp') c.aprox++;
+    }
+    c.visitados = c.total - (c.porEstado.pendiente || 0);
+    return c;
+  }, [prospLocales]);
+  const prospSeguimiento = useMemo(() => {
+    const hoy = fechaDentroDe(0), semana = fechaDentroDe(7);
+    const abiertos = prospLocales.filter(l => l.proxima_accion && ESTADOS_ABIERTOS.includes(estadoLocalProsp(l)));
+    const porFecha = (a, b) => String(a.proxima_accion).localeCompare(String(b.proxima_accion)) || (b.prioridad || 0) - (a.prioridad || 0);
+    return {
+      hoyToca: abiertos.filter(l => String(l.proxima_accion) <= hoy).sort(porFecha),
+      proximos: abiertos.filter(l => String(l.proxima_accion) > hoy && String(l.proxima_accion) <= semana).sort(porFecha),
+      sinFecha: prospLocales.filter(l => ['interesado', 'volver'].includes(estadoLocalProsp(l)) && !l.proxima_accion).sort((a, b) => (b.prioridad || 0) - (a.prioridad || 0)),
+    };
+  }, [prospLocales]);
+  const prospHoyToca = prospVisto && !prospCargando && !prospFaltaSQL ? prospSeguimiento.hoyToca.length : prospBadge;
+  const prospLocalSel = prospSel != null ? prospPorId.get(prospSel) || null : null;
+  const prospKm = (l) => (prospPos && l && l.lat != null ? distanciaKm(prospPos, { lat: Number(l.lat), lng: Number(l.lng) }) : null);
+  const prospOrdenados = useMemo(() => {
+    if (prospTab !== 'lista') return [];
+    const lista = [...prospVisibles];
+    if (prospOrden === 'cerca' && prospPos) {
+      const d = new globalThis.Map(lista.map(l => [l.id, l.lat != null ? distanciaKm(prospPos, { lat: Number(l.lat), lng: Number(l.lng) }) : Infinity]));
+      lista.sort((a, b) => d.get(a.id) - d.get(b.id));
+    } else if (prospOrden === 'ultima') lista.sort((a, b) => String(b.ultima_visita || '').localeCompare(String(a.ultima_visita || '')));
+    else if (prospOrden === 'proxima') lista.sort((a, b) => String(a.proxima_accion || '9999').localeCompare(String(b.proxima_accion || '9999')));
+    else if (prospOrden === 'prioridad') lista.sort((a, b) => (b.prioridad || 0) - (a.prioridad || 0) || (Number(b.rating) || 0) - (Number(a.rating) || 0));
+    else if (prospOrden === 'rating') lista.sort((a, b) => (Number(b.rating) || 0) - (Number(a.rating) || 0) || (b.num_resenas || 0) - (a.num_resenas || 0));
+    else lista.sort((a, b) => String(a.nombre).localeCompare(String(b.nombre), 'es'));
+    return lista;
+  }, [prospTab, prospVisibles, prospOrden, prospPos]);
+  const prospZonas = useMemo(() => (prospTab === 'zonas' ? resumenZonas(prospFiltrados) : []), [prospTab, prospFiltrados]);
+  // Clientes y leads de restaurantes del CRM que todavía no están en el listado (se traen al mapa con su estado)
+  const prospCRM = useMemo(() => {
+    if (!prospActiva) return { clientes: [], leads: [] };
+    const conCliente = new Set(prospLocales.map(l => l.cliente_id).filter(Boolean));
+    const conLead = new Set(prospLocales.map(l => l.lead_id).filter(Boolean));
+    const cli = clientes.filter(c => c.activo !== false && lineaDeCliente(c) === 'restaurantes' && !conCliente.has(c.id));
+    const cliIds = new Set(cli.map(c => c.id));
+    const led = leads.filter(x => !conLead.has(x.id) && TIPOS_CLIENTE_RESTAURANTES.includes(x.tipo)
+      && !(x.convertido_cliente_id && (conCliente.has(x.convertido_cliente_id) || cliIds.has(x.convertido_cliente_id))));
+    return { clientes: cli, leads: led };
+  }, [prospActiva, prospLocales, clientes, leads]);
+
+  // Sigue mi posición (punto azul); al salir de la sección se apaga (gasta batería)
+  const prospSeguirPosicion = () => {
+    if (!navigator.geolocation) { alert('Este navegador no da la posición.'); return; }
+    if (prospGpsRef.current != null) { if (prospPos) setProspVista({ lat: prospPos.lat, lng: prospPos.lng, zoom: 17, t: Date.now() }); return; }
+    let primera = true;
+    prospGpsRef.current = navigator.geolocation.watchPosition((p) => {
+      const pos = { lat: p.coords.latitude, lng: p.coords.longitude, precision: Math.round(p.coords.accuracy || 0) };
+      setProspPos(prev => (prev && distanciaKm(prev, pos) < 0.01 && Math.abs((prev.precision || 0) - pos.precision) < 15 ? prev : pos));
+      if (primera) { primera = false; setProspVista({ lat: pos.lat, lng: pos.lng, zoom: 17, t: Date.now() }); }
+    }, (err) => {
+      if (prospGpsRef.current != null) navigator.geolocation.clearWatch(prospGpsRef.current);
+      prospGpsRef.current = null;
+      alert('❌ No sé dónde estás: ' + (err.code === 1 ? 'el navegador no tiene permiso para la ubicación (actívalo en los ajustes del navegador para el ERP).' : err.message));
+    }, { enableHighAccuracy: true, maximumAge: 15000, timeout: 30000 });
+  };
+  useEffect(() => {
+    if (activeSection === 'prospeccion' || prospGpsRef.current == null) return;
+    navigator.geolocation.clearWatch(prospGpsRef.current);
+    prospGpsRef.current = null;
+  }, [activeSection]);
+
+  // Sitúa en el mapa los locales sin punto con CartoCiudad (IGN): 4 a la vez, reintentos y guardado en tandas de 25
+  const prospSituar = async (lista = null) => {
+    if (esLector) return;
+    const g = prospGeoRef.current;
+    if (g.corriendo) return;
+    const pendientes = (lista || prospLocales.filter(l => l.lat == null && !l.geo_intentado_at)).filter(l => l.lat == null);
+    if (!pendientes.length) return;
+    g.corriendo = true; g.parar = false;
+    const est = { total: pendientes.length, hechos: 0, situados: 0, aprox: 0, fallidos: 0, error: null };
+    setProspGeo({ ...est });
+    const cacheCP = new globalThis.Map();
+    const porGuardar = [];
+    let fallosSeguidos = 0, i = 0;
+    const guardar = async (todo = false) => {
+      while (porGuardar.length >= 25 || (todo && porGuardar.length)) {
+        const tanda = porGuardar.splice(0, 25);
+        const { error } = await supabase.rpc('prospeccion_guardar_coordenadas', { datos: tanda });
+        if (error) throw error;
+        const porId = new globalThis.Map(tanda.map(t => [t.id, t]));
+        const ahora = new Date().toISOString();
+        setProspLocales(prev => prev.map(l => {
+          const t = porId.get(l.id);
+          return t && !['manual', 'gps'].includes(l.geo_precision) ? { ...l, lat: t.lat, lng: t.lng, geo_precision: t.geo_precision, geo_intentado_at: ahora, codigo_postal: l.codigo_postal || t.codigo_postal } : l;
+        }));
+      }
+    };
+    const trabajador = async () => {
+      while (!g.parar && i < pendientes.length) {
+        const l = pendientes[i++];
+        let r = null;
+        for (let intento = 0; intento < 3 && !r && !g.parar; intento++) {
+          try { r = await geocodificarLocal(l, { pedir: pedirCartoCiudad, cacheCP }); fallosSeguidos = 0; }
+          catch (e) {
+            if (++fallosSeguidos >= 10) { g.parar = true; est.error = '⚠️ El buscador del IGN (CartoCiudad) no responde. Vuelve a intentarlo en un rato: sigue donde lo dejó.'; }
+            else await esperarMs(1500 * (intento + 1));
+          }
+        }
+        est.hechos++;
+        if (!r) continue; // no se marca: se vuelve a intentar en otra tanda
+        if (r.geo_precision === 'portal' || r.geo_precision === 'calle') est.situados++; else if (r.geo_precision === 'cp') est.aprox++; else est.fallidos++;
+        porGuardar.push({ id: l.id, lat: r.lat, lng: r.lng, geo_precision: r.geo_precision, codigo_postal: r.codigo_postal || null });
+        try { await guardar(); } catch (e) { g.parar = true; est.error = '❌ No se han podido guardar los puntos: ' + e.message; }
+        if (est.hechos % 5 === 0) setProspGeo({ ...est });
+      }
+    };
+    await Promise.all([trabajador(), trabajador(), trabajador(), trabajador()]);
+    try { await guardar(true); } catch (e) { est.error = est.error || '❌ No se han podido guardar los puntos: ' + e.message; }
+    const pausado = g.parar && !est.error;
+    g.corriendo = false; g.parar = false;
+    setProspGeo({ ...est, fin: true, pausado });
+  };
+
+  // Normaliza un local para insertarlo (mismas columnas en todas las filas)
+  const prospFilaNueva = (x, extra = {}) => {
+    const t = (v) => (v === undefined || v === null || String(v).trim() === '' ? null : String(v).trim());
+    const n = (v) => (v === undefined || v === null || v === '' || !isFinite(Number(v)) ? null : Number(v));
+    const fila = {
+      nombre: t(x.nombre), direccion: t(x.direccion), codigo_postal: cpValido(x.codigo_postal) || null, municipio: t(x.municipio),
+      barrio: t(x.barrio), telefono: t(x.telefono), email: t(x.email), web: t(x.web), tipo: t(x.tipo), cocina: t(x.cocina),
+      precio: t(x.precio), rating: n(x.rating), num_resenas: n(x.num_resenas), google_maps_url: t(x.google_maps_url), notas: t(x.notas),
+      contacto: t(x.contacto), lat: n(x.lat), lng: n(x.lng), geo_precision: x.lat != null && x.lng != null ? (x.geo_precision || 'excel') : null,
+      estado: x.estado || 'pendiente', lead_id: x.lead_id || null, cliente_id: x.cliente_id || null,
+      origen: x.origen || 'importado', importacion: x.importacion || null, creado_por: prospQuien(), ...extra,
+    };
+    fila.clave = x.clave || claveLocal(fila);
+    return fila;
+  };
+
+  // Importa el listado: tandas de 500, sin repetir (clave única); enlaza con el CRM y sitúa en el mapa
+  const prospImportarLocales = async ({ nuevos, archivo }) => {
+    if (esLector) return false;
+    const etiqueta = `${archivo || 'listado'} · ${new Date().toLocaleString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}`;
+    const filas = nuevos.map(l => prospFilaNueva(l, { importacion: etiqueta }));
+    const metidos = [];
+    for (let k = 0; k < filas.length; k += 500) {
+      const { data, error } = await supabase.from('prospeccion_locales').upsert(filas.slice(k, k + 500), { onConflict: 'clave', ignoreDuplicates: true }).select('*');
+      if (error) {
+        alert((faltaTablaProsp(error) ? '⚠️ Falta la tabla de prospección: ejecuta el SQL V142 en Supabase.' : '❌ Error al importar: ' + error.message) + (metidos.length ? `\n\nSe habían metido ya ${metidos.length} locales.` : ''));
+        if (metidos.length) prospParchear(setProspLocales, metidos, 'INSERT');
+        return false;
+      }
+      metidos.push(...(data || []));
+    }
+    prospParchear(setProspLocales, metidos, 'INSERT');
+    // Los que ya son clientes o leads del CRM (mismo nombre y CP) quedan enlazados y con su estado
+    const enlaces = emparejarConCRM(metidos, leads, clientes);
+    const actualizados = [];
+    for (const c of enlaces) {
+      const { data } = await supabase.from('prospeccion_locales').update({ lead_id: c.lead_id, cliente_id: c.cliente_id, estado: c.estado }).eq('id', c.id).eq('estado', 'pendiente').select().maybeSingle();
+      if (data) actualizados.push(data);
+    }
+    if (actualizados.length) prospParchear(setProspLocales, actualizados);
+    setProspImportar(false);
+    setProspVer('todos');
+    alert(`✅ ${metidos.length.toLocaleString('es-ES')} locales importados${enlaces.length ? ` (${enlaces.length} ya eran clientes o leads y quedan enlazados)` : ''}.\n\nAhora se sitúan en el mapa: tarda unos minutos y avanza mientras tengas el ERP abierto.`);
+    prospSituar(metidos.filter(l => l.lat == null));
+    return true;
+  };
+
+  // Deshace una importación: borra sus locales que no se han tocado (sin visitas, lead ni cliente)
+  const prospDeshacerImportacion = async (etiqueta) => {
+    if (esLector) return;
+    const borrables = prospLocales.filter(l => l.importacion === etiqueta && !l.lead_id && !l.cliente_id && !(prospVisitasDe[l.id] || []).length);
+    const total = prospLocales.filter(l => l.importacion === etiqueta).length;
+    if (!borrables.length) { alert('No hay locales de esa importación sin tocar.'); return; }
+    if (!window.confirm(`¿Quitar ${borrables.length} de los ${total} locales de «${etiqueta}»?\n\nSolo se quitan los que no tienen visitas, lead ni cliente.`)) return;
+    for (let k = 0; k < borrables.length; k += 400) {
+      const ids = borrables.slice(k, k + 400).map(l => l.id);
+      const { error } = await supabase.from('prospeccion_locales').delete().in('id', ids);
+      if (error) { alert('❌ ' + error.message); break; }
+      prospParchear(setProspLocales, ids.map(id => ({ id })), 'DELETE');
+    }
+  };
+
+  // Trae al mapa los clientes y leads de restaurantes del CRM (con su estado: cliente, interesado, visitado…)
+  const prospTraerCRM = async () => {
+    if (esLector) return;
+    const { clientes: cli, leads: led } = prospCRM;
+    if (!cli.length && !led.length) return;
+    setProspTrayendo(true);
+    const leadDeCliente = {};
+    for (const x of leads) if (x.convertido_cliente_id) leadDeCliente[x.convertido_cliente_id] = x.id;
+    const filas = [
+      ...cli.map(c => prospFilaNueva({ nombre: c.nombre, direccion: c.direccion, codigo_postal: c.codigo_postal, municipio: c.ciudad || 'Madrid', telefono: c.telefono, email: c.email, contacto: c.contacto, tipo: tipoClienteConfig[c.tipo]?.label?.replace(/\s*\(.*\)$/, '') || c.tipo, estado: 'cliente', cliente_id: c.id, lead_id: leadDeCliente[c.id] || null, origen: 'crm' })),
+      ...led.map(x => prospFilaNueva({ nombre: x.nombre || x.empresa, direccion: x.direccion, codigo_postal: x.codigo_postal, municipio: x.ciudad || 'Madrid', telefono: x.telefono, email: x.email, contacto: x.contacto, tipo: tipoClienteConfig[x.tipo]?.label?.replace(/\s*\(.*\)$/, '') || x.tipo, notas: x.notas, estado: x.convertido_cliente_id ? 'cliente' : estadoDesdeLead(x), lead_id: x.id, cliente_id: x.convertido_cliente_id || null, origen: 'crm' })),
+    ].filter(f => f.nombre);
+    // Si dos tienen la misma clave (mismo nombre y dirección), se distinguen para no chocar con el índice único
+    const vistas = new Set(prospClaves);
+    for (const f of filas) { let k = f.clave, n = 2; while (vistas.has(k)) k = `${f.clave}#${n++}`; f.clave = k; vistas.add(k); }
+    const { data, error } = await supabase.from('prospeccion_locales').insert(filas).select('*');
+    setProspTrayendo(false);
+    if (error) { alert('❌ No se han podido traer: ' + error.message); return; }
+    prospParchear(setProspLocales, data || [], 'INSERT');
+    setProspImportar(false);
+    setProspVer('visitados');
+    prospSituar((data || []).filter(l => l.lat == null));
+  };
+
+  // Guarda una visita: el local se pone al día solo (trigger) y, si es un lead, queda en su seguimiento
+  const RESULTADO_LEAD_DE_VISITA = { visitado: 'neutro', volver: 'neutro', interesado: 'positivo', no_interesa: 'negativo', cliente: 'positivo', descartado: 'negativo', nota: 'neutro' };
+  const ESTADO_LEAD_DE_VISITA = { visitado: 'contactado', volver: 'contactado', interesado: 'interesado', no_interesa: 'perdido', cliente: 'ganado', descartado: 'perdido' };
+  const ORDEN_ESTADOS_LEAD = ['nuevo', 'contactado', 'interesado', 'negociando', 'ganado'];
+  const prospAnotarEnLead = async (leadId, v) => {
+    const lead = leads.find(x => x.id === leadId);
+    if (!lead) return;
+    const r = RESULTADOS_VISITA.find(x => x.id === v.resultado);
+    const resumen = [`${r?.label || v.resultado} (Prospección${v.hecho_por ? ', ' + v.hecho_por : ''})`, v.contacto ? `con ${v.contacto}` : '', v.notas || '', v.muestra ? 'dejó muestra' : ''].filter(Boolean).join(' · ');
+    const { error } = await supabase.from('lead_actividades').insert({
+      lead_id: leadId, tipo: v.resultado === 'nota' ? 'nota' : 'visita', fecha: v.fecha || new Date().toISOString(), resumen,
+      resultado: RESULTADO_LEAD_DE_VISITA[v.resultado] || 'neutro', proximo_paso: v.proxima_fecha ? 'Volver a pasar' : null, proxima_fecha: v.proxima_fecha || null,
+    });
+    if (error) { alert('⚠️ La visita está guardada, pero no se ha podido apuntar en el lead: ' + error.message); return; }
+    const cambios = { ultima_actividad: new Date().toISOString() };
+    if (v.proxima_fecha || v.resultado !== 'nota') cambios.proximo_seguimiento = v.proxima_fecha || null;
+    // El lead avanza en el embudo (nunca retrocede); «no le interesa» o «descartar» lo dan por perdido si no estaba ganado
+    const nuevo = ESTADO_LEAD_DE_VISITA[v.resultado];
+    const avanza = nuevo && nuevo !== lead.estado && lead.estado !== 'ganado' && (nuevo === 'perdido' || ORDEN_ESTADOS_LEAD.indexOf(nuevo) > ORDEN_ESTADOS_LEAD.indexOf(lead.estado));
+    if (avanza) cambios.estado = nuevo;
+    const { error: e2 } = await supabase.from('leads').update(cambios).eq('id', leadId);
+    if (!e2 && avanza) {
+      await supabase.from('lead_actividades').insert({
+        lead_id: leadId, tipo: 'cambio_estado', fecha: new Date().toISOString(), estado_anterior: lead.estado, estado_nuevo: nuevo,
+        resumen: `Estado cambiado: ${estadoLeadConfig[lead.estado]?.label || lead.estado} → ${estadoLeadConfig[nuevo]?.label || nuevo} (desde Prospección)`,
+      });
+    }
+    refetchLeads();
+    refetchLeadActividades();
+  };
+  const prospGuardarVisita = async (local, datos) => {
+    if (esLector) return false;
+    const km = prospKm(local);
+    const fila = {
+      local_id: local.id, resultado: datos.resultado, contacto: datos.contacto || null, notas: datos.notas || null, muestra: !!datos.muestra,
+      proxima_fecha: datos.proxima_fecha || null, hecho_por: prospQuien(),
+      // La posición solo si estoy al lado del local (así sirve para saber que la visita fue allí)
+      lat: km != null && km < 0.5 ? prospPos.lat : null, lng: km != null && km < 0.5 ? prospPos.lng : null,
+    };
+    const { data: v, error } = await supabase.from('prospeccion_visitas').insert(fila).select().single();
+    if (error) { alert(faltaTablaProsp(error) ? '⚠️ Ejecuta el SQL V142 en Supabase.' : '❌ No se ha guardado la visita: ' + error.message); return false; }
+    prospParchear(setProspVisitas, [v], 'INSERT');
+    const { data: l2 } = await supabase.from('prospeccion_locales').select('*').eq('id', local.id).maybeSingle();
+    if (l2) prospParchear(setProspLocales, [l2]);
+    if (local.lead_id) await prospAnotarEnLead(local.lead_id, v);
+    return true;
+  };
+  const prospBorrarVisita = async (v) => {
+    if (esLector || !window.confirm('¿Borrar esta visita?\n\nSolo si se apuntó por error (queda en el historial de cambios). El local vuelve al estado de la visita anterior.')) return;
+    const { error } = await supabase.from('prospeccion_visitas').delete().eq('id', v.id);
+    if (error) { alert('❌ ' + error.message); return; }
+    prospParchear(setProspVisitas, [{ id: v.id }], 'DELETE');
+    const { data: l2 } = await supabase.from('prospeccion_locales').select('*').eq('id', v.local_id).maybeSingle();
+    if (l2) prospParchear(setProspLocales, [l2]);
+  };
+  const prospActualizarLocal = async (id, cambios) => {
+    if (esLector) return null;
+    const { data, error } = await supabase.from('prospeccion_locales').update(cambios).eq('id', id).select().single();
+    if (error) { alert('❌ No se ha guardado: ' + error.message); return null; }
+    prospParchear(setProspLocales, [data]);
+    return data;
+  };
+
+  // Alta o edición de un local desde su formulario
+  const prospGuardarLocal = async (datos) => {
+    if (esLector) return false;
+    if (datos.codigo_postal && String(datos.codigo_postal).trim() && !cpValido(datos.codigo_postal)) { alert('El código postal tiene que tener 5 cifras.'); return false; }
+    if (datos.id) {
+      const t = (v) => (v === undefined || v === null || String(v).trim() === '' ? null : String(v).trim());
+      const cambios = {
+        nombre: t(datos.nombre), direccion: t(datos.direccion), codigo_postal: cpValido(datos.codigo_postal) || null, municipio: t(datos.municipio),
+        barrio: t(datos.barrio), telefono: t(datos.telefono), email: t(datos.email), web: t(datos.web), tipo: t(datos.tipo), cocina: t(datos.cocina),
+        precio: t(datos.precio), contacto: t(datos.contacto), notas: t(datos.notas), lat: datos.lat ?? null, lng: datos.lng ?? null,
+        geo_precision: datos.lat != null ? datos.geo_precision : (datos.geo_precision === 'no_encontrado' ? 'no_encontrado' : null),
+      };
+      if (cambios.lat != null || cambios.geo_precision === 'no_encontrado') cambios.geo_intentado_at = new Date().toISOString();
+      if (!(await prospActualizarLocal(datos.id, cambios))) return false;
+    } else {
+      const fila = prospFilaNueva({ ...datos, origen: datos.origen || 'manual' });
+      if (fila.lat != null || datos.geo_precision === 'no_encontrado') fila.geo_intentado_at = new Date().toISOString();
+      if (fila.lat == null && datos.geo_precision === 'no_encontrado') fila.geo_precision = 'no_encontrado';
+      const { data, error } = await supabase.from('prospeccion_locales').insert(fila).select().single();
+      if (error) {
+        alert(error.code === '23505' ? '⚠️ Ese local ya está en el listado (mismo nombre y dirección). Búscalo en la lista.' : faltaTablaProsp(error) ? '⚠️ Ejecuta el SQL V142 en Supabase.' : '❌ No se ha guardado: ' + error.message);
+        return false;
+      }
+      prospParchear(setProspLocales, [data], 'INSERT');
+      setProspSel(data.id);
+    }
+    setProspEditar(null);
+    return true;
+  };
+
+  // Un toque en el mapa con «Nuevo local aquí» o «Mover el punto»
+  const prospElegirPunto = async ({ lat, lng }) => {
+    const modo = prospModo;
+    setProspModo(null);
+    if (modo === 'mover' && prospLocalSel) {
+      await prospActualizarLocal(prospLocalSel.id, { lat, lng, geo_precision: 'manual', geo_intentado_at: new Date().toISOString() });
+      return;
+    }
+    if (modo === 'nuevo') {
+      let dir = null;
+      try { dir = direccionDeInversa(await pedirCartoCiudad(urlInversa(lat, lng))); } catch { /* sin dirección: se escribe a mano */ }
+      setProspEditar({ lat, lng, geo_precision: 'manual', origen: 'manual', direccion: dir?.direccion || '', codigo_postal: dir?.codigo_postal || '', municipio: dir?.municipio || 'Madrid' });
+    }
+  };
+  // «Estoy en la puerta»: alta con mi posición del GPS
+  const prospNuevoAqui = async () => {
+    if (!prospPos) { prospSeguirPosicion(); alert('Activo tu posición: cuando salga el punto azul, vuelve a pulsar «Estoy aquí».'); return; }
+    let dir = null;
+    try { dir = direccionDeInversa(await pedirCartoCiudad(urlInversa(prospPos.lat, prospPos.lng))); } catch { /* sin dirección */ }
+    setProspEditar({ lat: prospPos.lat, lng: prospPos.lng, geo_precision: 'gps', origen: 'gps', direccion: dir?.direccion || '', codigo_postal: dir?.codigo_postal || '', municipio: dir?.municipio || 'Madrid' });
+  };
+
+  // Ruta a pie por los 9 más cercanos por visitar (o con visita pendiente para hoy), en orden, en Google Maps
+  const prospRuta = () => {
+    let origen = prospPos;
+    if (!origen) { try { origen = JSON.parse(localStorage.getItem('rf_prosp_vista') || 'null'); } catch { origen = null; } }
+    if (!origen) { alert('Activa «Mi posición» o mueve el mapa a la zona donde vas a ir.'); return; }
+    const hoy = fechaDentroDe(0);
+    const candidatos = prospFiltrados.filter(l => l.lat != null && (estadoLocalProsp(l) === 'pendiente' || (ESTADOS_ABIERTOS.includes(estadoLocalProsp(l)) && l.proxima_accion && String(l.proxima_accion) <= hoy)));
+    const paradas = ordenarRuta(origen, masCercanos(candidatos, origen, 9).map(x => x.local));
+    if (!paradas.length) { alert('No hay locales por visitar con punto en el mapa por aquí.'); return; }
+    window.open(rutaGoogleMaps(prospPos, paradas), '_blank', 'noopener');
+  };
+
+  // Pasar a leads: crea el lead con lo que se sabe y copia las visitas a su seguimiento
+  const ESTADO_LEAD_DE_LOCAL = { pendiente: 'nuevo', visitado: 'contactado', volver: 'contactado', interesado: 'interesado', no_interesa: 'perdido', cliente: 'ganado', descartado: 'perdido' };
+  const prospCrearLead = async (local) => {
+    if (esLector || local.lead_id) return;
+    const tipo = tipoClienteDeLocal(local.tipo);
+    const { data: lead, error } = await supabase.from('leads').insert({
+      nombre: local.nombre, empresa: local.nombre, tipo: tipoClienteConfig[tipo] ? tipo : 'restaurante', contacto: local.contacto || null,
+      email: local.email || null, telefono: local.telefono || null, direccion: local.direccion || null, codigo_postal: local.codigo_postal || null,
+      ciudad: local.municipio || 'Madrid', estado: ESTADO_LEAD_DE_LOCAL[estadoLocalProsp(local)] || 'nuevo', origen: 'prospeccion',
+      notas: [[local.tipo, local.cocina, local.precio].filter(Boolean).join(' · '), local.notas].filter(Boolean).join('\n') || null,
+      ultima_actividad: local.ultima_visita || null, proximo_seguimiento: local.proxima_accion || null, convertido_cliente_id: local.cliente_id || null,
+    }).select().single();
+    if (error) { alert('❌ No se ha podido crear el lead: ' + error.message); return; }
+    await prospActualizarLocal(local.id, { lead_id: lead.id });
+    const previas = (prospVisitasDe[local.id] || []).slice().reverse();
+    if (previas.length) {
+      const { error: e2 } = await supabase.from('lead_actividades').insert(previas.map(v => ({
+        lead_id: lead.id, tipo: v.resultado === 'nota' ? 'nota' : 'visita', fecha: v.fecha,
+        resumen: [`${RESULTADOS_VISITA.find(x => x.id === v.resultado)?.label || v.resultado} (Prospección${v.hecho_por ? ', ' + v.hecho_por : ''})`, v.contacto ? `con ${v.contacto}` : '', v.notas || '', v.muestra ? 'dejó muestra' : ''].filter(Boolean).join(' · '),
+        resultado: RESULTADO_LEAD_DE_VISITA[v.resultado] || 'neutro', proximo_paso: v.proxima_fecha ? 'Volver a pasar' : null, proxima_fecha: v.proxima_fecha || null,
+      })));
+      if (e2) alert('⚠️ Lead creado, pero sin copiar las visitas a su seguimiento: ' + e2.message);
+    }
+    refetchLeads();
+    refetchLeadActividades();
+  };
+
+  // Hacer cliente: abre la ficha de cliente rellena; al guardarla se enlaza el local, se apunta la visita y el lead pasa a ganado
+  const prospHacerCliente = (local, extra = {}) => {
+    if (esLector) return;
+    const lead = local.lead_id ? leads.find(x => x.id === local.lead_id) : null;
+    const tipo = tipoClienteDeLocal(local.tipo);
+    const tipoOk = tipoClienteConfig[tipo] ? tipo : 'restaurante';
+    setProspClienteDe({
+      local, extra,
+      prefill: {
+        nombre: local.nombre, tipo: tipoOk, linea_negocio: lineaDeTipo(tipoOk),
+        contacto: extra.contacto || local.contacto || lead?.contacto || '', email: local.email || lead?.email || '', telefono: local.telefono || lead?.telefono || '',
+        direccion: local.direccion || lead?.direccion || '', codigo_postal: local.codigo_postal || lead?.codigo_postal || '', ciudad: local.municipio || 'Madrid',
+      },
+    });
+  };
+  const prospGuardarCliente = async (form) => {
+    const de = prospClienteDe;
+    const limpio = Array.isArray(form.descuentos_fechas) ? { ...form, descuentos_fechas: form.descuentos_fechas.filter(t => t && t.hasta && t.pct !== '' && t.pct !== null && t.pct !== undefined).map(t => ({ hasta: t.hasta, pct: parseFloat(t.pct) || 0 })) } : form;
+    const id = await handleSave('clientes', limpio);
+    if (!id || !de) return null; // handleSave ya ha avisado del error
+    setProspClienteDe(null);
+    const { local, extra } = de;
+    const enlazado = await prospActualizarLocal(local.id, { cliente_id: id });
+    await prospGuardarVisita({ ...(enlazado || local), cliente_id: id }, { resultado: 'cliente', contacto: extra?.contacto || null, notas: extra?.notas || 'Alta como cliente', muestra: false, proxima_fecha: null });
+    if (local.lead_id) {
+      const { error } = await supabase.from('leads').update({ convertido_cliente_id: id, estado: 'ganado' }).eq('id', local.lead_id);
+      if (error) alert('⚠️ Cliente creado, pero su lead no se ha marcado como ganado: ' + error.message);
+      refetchLeads();
+    }
+    return { id };
+  };
+
+  const prospExportar = () => exportToExcel(prospVisibles, 'prospeccion', [
+    { header: 'Nombre', accessor: l => l.nombre },
+    { header: 'Estado', accessor: l => ESTADOS_PROSPECCION[estadoLocalProsp(l)].label },
+    { header: 'Prioridad', accessor: l => l.prioridad || 0 },
+    { header: 'Dirección', accessor: l => l.direccion || '' },
+    { header: 'CP', accessor: l => l.codigo_postal || '' },
+    { header: 'Municipio', accessor: l => l.municipio || '' },
+    { header: 'Barrio', accessor: l => l.barrio || '' },
+    { header: 'Tipo', accessor: l => l.tipo || '' },
+    { header: 'Cocina', accessor: l => l.cocina || '' },
+    { header: 'Teléfono', accessor: l => l.telefono || '' },
+    { header: 'Email', accessor: l => l.email || '' },
+    { header: 'Contacto', accessor: l => l.contacto || '' },
+    { header: 'Valoración', accessor: l => l.rating ?? '' },
+    { header: 'Visitas', accessor: l => l.visitas || 0 },
+    { header: 'Última visita', accessor: l => (l.ultima_visita ? String(l.ultima_visita).slice(0, 10) : '') },
+    { header: 'Próximo paso', accessor: l => l.proxima_accion || '' },
+    { header: 'Nota del próximo paso', accessor: l => l.proxima_accion_nota || '' },
+    { header: 'Notas', accessor: l => l.notas || '' },
+    { header: 'Lead', accessor: l => (l.lead_id ? 'Sí' : '') },
+    { header: 'Cliente', accessor: l => (l.cliente_id ? clientes.find(c => c.id === l.cliente_id)?.nombre || 'Sí' : '') },
+    { header: 'Latitud', accessor: l => l.lat ?? '' },
+    { header: 'Longitud', accessor: l => l.lng ?? '' },
+    { header: 'Punto', accessor: l => PRECISION_GEO[l.geo_precision] || '' },
+  ]);
+
+  const prospAbrir = (l, centrar = true) => {
+    setProspSel(l.id);
+    if (centrar && l.lat != null) setProspVista({ lat: Number(l.lat), lng: Number(l.lng), zoom: 17, t: Date.now() });
+  };
+  const prospIrAlMapa = (l) => { setProspTab('mapa'); prospAbrir(l); };
+
+  // Una fila de local en las listas (Lista, Seguimiento, Cerca de ti)
+  const filaLocalProsp = (l, extra = null) => {
+    const e = ESTADOS_PROSPECCION[estadoLocalProsp(l)];
+    const km = prospKm(l);
+    return (
+      <button key={l.id} onClick={() => prospAbrir(l, prospTab === 'mapa')} className={`w-full text-left p-3 rounded-xl border transition-colors ${prospSel === l.id ? 'border-orange-400 bg-orange-50' : 'border-neutral-200 bg-white hover:bg-neutral-50'}`}>
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <p className="font-bold text-neutral-900 truncate">{(l.prioridad || 0) > 0 && <span className="text-amber-500 mr-1">{'★'.repeat(l.prioridad)}</span>}{l.nombre}</p>
+            <p className="text-xs text-neutral-700 truncate">{[l.direccion, l.codigo_postal].filter(Boolean).join(', ') || 'Sin dirección'}{l.tipo ? ` · ${l.tipo}` : ''}</p>
+            {extra}
+          </div>
+          <div className="text-right shrink-0">
+            <span className={`inline-block px-2 py-0.5 rounded-full text-[11px] font-bold ${e.badge}`}>{e.emoji} {e.label}</span>
+            {km != null && <p className="text-[11px] font-semibold text-blue-700 mt-0.5">{textoDistancia(km)}</p>}
+            {l.lat == null && <p className="text-[11px] text-neutral-500 mt-0.5">sin punto</p>}
+          </div>
+        </div>
+      </button>
+    );
+  };
+
+  const renderProspeccion = () => {
+    if (prospFaltaSQL) return (
+      <div className="space-y-4">
+        <h1 className="text-3xl font-black text-neutral-900">Prospección</h1>
+        <Card className="p-6 border-amber-300 bg-amber-50"><p className="font-bold text-amber-800">⚠️ Falta preparar la base de datos</p><p className="text-sm text-amber-800 mt-1">Ejecuta el SQL V142 (ROOTFLOW-SQL-V142-PROSPECCION.sql) en el SQL Editor de Supabase y recarga.</p></Card>
+      </div>
+    );
+    const c = prospCuentas;
+    const local = prospLocalSel;
+    const estadosSwitch = prospVer === 'visitados' ? Object.keys(ESTADOS_PROSPECCION).filter(k => k !== 'pendiente') : prospVer === 'todos' ? Object.keys(ESTADOS_PROSPECCION) : [];
+    const geo = prospGeo;
+    const importaciones = Object.entries(prospLocales.reduce((m, l) => { if (l.importacion) m[l.importacion] = (m[l.importacion] || 0) + 1; return m; }, {}));
+    const cercanos = prospTab === 'mapa' && prospPos ? masCercanos(prospFiltrados.filter(l => estadoLocalProsp(l) === 'pendiente'), prospPos, 8) : [];
+    const pendientesCRM = prospCRM.clientes.length + prospCRM.leads.length;
+    const tabs = [['mapa', '🗺️ Mapa'], ['lista', '📋 Lista'], ['zonas', '📍 Zonas'], ['seguimiento', `📅 Seguimiento${prospSeguimiento.hoyToca.length ? ` (${prospSeguimiento.hoyToca.length})` : ''}`]];
+    const ficha = local && (
+      <FichaLocalProspeccion
+        key={local.id}
+        local={local}
+        visitas={prospVisitasDe[local.id] || []}
+        esLector={esLector}
+        distancia={prospKm(local)}
+        lead={local.lead_id ? leads.find(x => x.id === local.lead_id) : null}
+        cliente={local.cliente_id ? clientes.find(x => x.id === local.cliente_id) : null}
+        onGuardarVisita={(d) => prospGuardarVisita(local, d)}
+        onCerrar={() => { setProspSel(null); setProspModo(null); }}
+        onEditar={() => setProspEditar(local)}
+        onMoverPunto={() => { setProspTab('mapa'); setProspModo('mover'); }}
+        onCrearLead={() => prospCrearLead(local)}
+        onVerLead={() => { const ld = leads.find(x => x.id === local.lead_id); if (ld) setLeadSeguimiento(ld); }}
+        onHacerCliente={(extra) => prospHacerCliente(local, extra)}
+        onVerCliente={() => { const cl = clientes.find(x => x.id === local.cliente_id); if (cl) { setEditingItem(cl); setShowModal('cliente'); } }}
+        onPrioridad={(n) => prospActualizarLocal(local.id, { prioridad: n })}
+        onBorrarVisita={prospBorrarVisita}
+        onVerEnMapa={prospTab !== 'mapa' ? () => prospIrAlMapa(local) : null}
+      />
+    );
+    return (
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h1 className="text-3xl font-black text-neutral-900">Prospección</h1>
+            <p className="text-neutral-600 font-medium">
+              {prospCargando && !c.total ? 'Cargando el listado…' : `${c.total.toLocaleString('es-ES')} locales · ${c.visitados.toLocaleString('es-ES')} visitados (${c.total ? Math.round(c.visitados / c.total * 100) : 0} %) · ${(c.porEstado.interesado || 0)} interesados · ${(c.porEstado.cliente || 0)} clientes`}
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {/* V142: en el móvil (en la calle) solo «Añadir local»; importar y exportar, desde el ordenador */}
+            {!esLector && <Button variant="secondary" size="sm" className="hidden md:flex" onClick={() => setProspImportar(true)}><Upload size={16} /> Importar listado</Button>}
+            {!esLector && <Button variant="secondary" size="sm" onClick={() => setProspEditar({})}><Plus size={16} /> Añadir local</Button>}
+            <Button variant="secondary" size="sm" className="hidden md:flex" onClick={prospExportar}><FileSpreadsheet size={16} /> Excel</Button>
+          </div>
+        </div>
+
+        {!prospCargando && c.total === 0 && (
+          <Card className="p-6 text-center" data-rf-no>
+            <p className="text-lg font-bold text-neutral-900">🗺️ Todavía no hay locales</p>
+            <p className="text-sm text-neutral-700 mt-1 max-w-xl mx-auto">Importa el Excel con los bares y restaurantes de Madrid: cada uno sale en el mapa y desde su ficha se apunta la visita, se pasa a lead o se hace cliente.</p>
+            {!esLector && <div className="flex flex-wrap justify-center gap-2 mt-4"><Button onClick={() => setProspImportar(true)}><Upload size={16} /> Importar listado</Button>{pendientesCRM > 0 && <Button variant="success" onClick={prospTraerCRM} disabled={prospTrayendo}>{prospTrayendo ? <Loader2 size={16} className="animate-spin" /> : <MapPin size={16} />} Traer los {pendientesCRM} restaurantes del CRM</Button>}</div>}
+          </Card>
+        )}
+
+        {geo && !geo.fin && (
+          <div className="p-3 rounded-2xl border border-blue-200 bg-blue-50" data-rf-no>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm font-semibold text-blue-900"><Loader2 size={14} className="inline animate-spin mr-1" />Situando en el mapa: {geo.hechos.toLocaleString('es-ES')} de {geo.total.toLocaleString('es-ES')} · {geo.situados} en su calle · {geo.aprox} aproximados · {geo.fallidos} sin encontrar</p>
+              <Button size="sm" variant="secondary" onClick={() => { prospGeoRef.current.parar = true; }}>Pausar</Button>
+            </div>
+            <div className="mt-2 h-2 rounded-full bg-blue-100 overflow-hidden"><div className="h-full bg-blue-500 transition-all" style={{ width: `${geo.total ? geo.hechos / geo.total * 100 : 0}%` }} /></div>
+            <p className="text-xs text-blue-900 mt-1">Deja el ERP abierto mientras tanto (puedes seguir usándolo).</p>
+          </div>
+        )}
+        {geo && geo.fin && (
+          <div className={`p-3 rounded-2xl border flex flex-wrap items-center justify-between gap-2 ${geo.error ? 'border-red-200 bg-red-50' : 'border-green-200 bg-green-50'}`} data-rf-no>
+            <p className={`text-sm font-semibold ${geo.error ? 'text-red-800' : 'text-green-800'}`}>{geo.error || (geo.pausado ? '⏸️ Pausado.' : '✅ Listo.')} {geo.situados} en su calle · {geo.aprox} aproximados (centro del CP) · {geo.fallidos} sin encontrar.</p>
+            <button onClick={() => setProspGeo(null)} className="p-1 rounded-lg hover:bg-white/60"><X size={16} /></button>
+          </div>
+        )}
+        {!esLector && !(geo && !geo.fin) && c.porSituar > 0 && (
+          <div className="p-3 rounded-2xl border border-amber-200 bg-amber-50 flex flex-wrap items-center justify-between gap-2" data-rf-no>
+            <p className="text-sm font-semibold text-amber-900">📍 {c.porSituar.toLocaleString('es-ES')} locales todavía sin situar en el mapa.</p>
+            <Button size="sm" onClick={() => prospSituar()}>Situarlos ahora</Button>
+          </div>
+        )}
+
+        {c.total > 0 && (
+          <>
+            <div className="flex flex-wrap items-center gap-2" data-rf-no>
+              <div className="inline-flex rounded-xl border border-neutral-300 bg-white p-0.5">
+                {[['visitados', `Visitados · ${c.visitados.toLocaleString('es-ES')}`], ['pendientes', `Sin visitar · ${(c.porEstado.pendiente || 0).toLocaleString('es-ES')}`], ['todos', 'Todos']].map(([k, t]) => (
+                  <button key={k} onClick={() => setProspVer(k)} className={`px-3 py-1.5 rounded-lg text-sm font-semibold whitespace-nowrap ${prospVer === k ? 'bg-orange-500 text-white' : 'text-neutral-700 hover:bg-neutral-100'}`}>{t}</button>
+                ))}
+              </div>
+              <div className="relative flex-1 min-w-[180px]">
+                <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-400" />
+                <input defaultValue={prospBuscar} onChange={e => { const v = e.target.value; clearTimeout(prospBuscarT.current); prospBuscarT.current = setTimeout(() => { setProspBuscar(v); setProspLimite(100); }, 250); }} placeholder="Buscar nombre, calle, cocina, contacto…" className="w-full pl-9 pr-3 py-2 rounded-xl border border-neutral-300 text-sm bg-white" />
+              </div>
+              {(() => { const n = prospEstados.length + (prospSinPunto ? 1 : 0) + (prospCP ? 1 : 0) + (prospTipo ? 1 : 0); return (
+                <button onClick={() => setProspFiltrosMovil(v => !v)} className={chipProsp(n > 0, 'md:hidden flex items-center gap-1')}><Filter size={14} /> Filtros{n ? ` · ${n}` : ''} <ChevronDown size={14} className={prospFiltrosMovil ? 'rotate-180' : ''} /></button>
+              ); })()}
+              <div className={`${prospFiltrosMovil ? 'flex' : 'hidden'} md:flex items-center gap-2`}>
+                <input value={prospCP} onChange={e => setProspCP(e.target.value.replace(/\D/g, '').slice(0, 5))} placeholder="CP" inputMode="numeric" className="w-20 px-3 py-2 rounded-xl border border-neutral-300 text-sm bg-white" />
+                {prospTipos.length > 1 && (
+                  <select value={prospTipo} onChange={e => setProspTipo(e.target.value)} className="px-3 py-2 rounded-xl border border-neutral-300 text-sm bg-white max-w-[180px]">
+                    <option value="">Todos los tipos</option>
+                    {prospTipos.map(([t, n]) => <option key={t} value={t}>{t} ({n})</option>)}
+                  </select>
+                )}
+              </div>
+            </div>
+            {(estadosSwitch.length > 0 || c.sinPunto > 0) && (
+              <div className={`${prospFiltrosMovil ? 'flex' : 'hidden'} md:flex flex-wrap items-center gap-1.5`} data-rf-no>
+                {estadosSwitch.map(k => {
+                  const e = ESTADOS_PROSPECCION[k];
+                  const on = prospEstados.includes(k);
+                  return (
+                    <button key={k} onClick={() => setProspEstados(s => (on ? s.filter(x => x !== k) : [...s, k]))} className={chipProsp(on, 'flex items-center gap-1.5')}>
+                      <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ background: e.color }} />{e.label} · {(c.porEstado[k] || 0).toLocaleString('es-ES')}
+                    </button>
+                  );
+                })}
+                {c.sinPunto > 0 && <button onClick={() => setProspSinPunto(v => !v)} className={chipProsp(prospSinPunto)}>Sin punto en el mapa · {c.sinPunto.toLocaleString('es-ES')}</button>}
+                {(prospEstados.length > 0 || prospSinPunto || prospCP || prospTipo) && <button onClick={() => { setProspEstados([]); setProspSinPunto(false); setProspCP(''); setProspTipo(''); }} className="text-xs font-semibold text-orange-700 underline ml-1">Quitar filtros</button>}
+              </div>
+            )}
+
+            <div className="flex gap-1 border-b border-neutral-200 overflow-x-auto" data-rf-no>
+              {tabs.map(([k, t]) => (
+                <button key={k} onClick={() => setProspTab(k)} className={`px-3 py-2 text-sm font-semibold whitespace-nowrap border-b-2 -mb-px ${prospTab === k ? 'border-orange-500 text-orange-700' : 'border-transparent text-neutral-600 hover:text-neutral-900'}`}>{t}</button>
+              ))}
+            </div>
+
+            <div className="md:flex md:gap-4 md:items-start">
+              <div className="flex-1 min-w-0 space-y-3">
+                {prospTab === 'mapa' && (
+                  <>
+                    <div className="flex flex-wrap items-center gap-2" data-rf-no>
+                      <Button size="sm" variant={prospPos ? 'primary' : 'secondary'} onClick={prospSeguirPosicion}><LocateFixed size={15} /> {prospPos ? 'Centrar en mí' : 'Mi posición'}</Button>
+                      <Button size="sm" variant="secondary" onClick={prospRuta}><Footprints size={15} /> <span className="md:hidden">Ruta</span><span className="hidden md:inline">Ruta por los más cercanos</span></Button>
+                      {!esLector && <Button size="sm" variant="secondary" onClick={() => setProspModo(prospModo === 'nuevo' ? null : 'nuevo')}><Plus size={15} /> <span className="md:hidden">Nuevo</span><span className="hidden md:inline">Nuevo local en el mapa</span></Button>} {/* V142: en el móvil, textos cortos (una sola fila) */}
+                      {!esLector && prospPos && <Button size="sm" variant="secondary" onClick={prospNuevoAqui}><MapPinned size={15} /> <span className="md:hidden">Estoy aquí</span><span className="hidden md:inline">Estoy aquí: nuevo local</span></Button>}
+                      <span className="text-xs font-semibold text-neutral-700 ml-auto">{prospVisibles.filter(l => l.lat != null).length.toLocaleString('es-ES')} en el mapa{prospVisibles.some(l => l.lat == null) ? ` · ${prospVisibles.filter(l => l.lat == null).length} sin punto (en la lista)` : ''}</span>
+                    </div>
+                    {prospModo && (
+                      <div className="p-2.5 rounded-xl bg-orange-500 text-white text-sm font-semibold flex items-center justify-between gap-2" data-rf-no>
+                        <span>👆 {prospModo === 'nuevo' ? 'Toca en el mapa dónde está el local nuevo' : `Toca en el mapa dónde está «${local?.nombre || ''}»`}</span>
+                        <button onClick={() => setProspModo(null)} className="px-2 py-0.5 rounded-lg bg-white/20 hover:bg-white/30">Cancelar</button>
+                      </div>
+                    )}
+                    <div className="h-[58vh] min-h-[320px] isolate">
+                      <ErrorMapa>
+                        <React.Suspense fallback={<div className="h-full rounded-2xl border border-neutral-200 bg-neutral-100 flex items-center justify-center text-neutral-600 text-sm"><Loader2 size={18} className="animate-spin mr-2" /> Cargando el mapa…</div>}>
+                          <MapaProspeccion locales={prospVisibles} colores={COLORES_PROSPECCION} seleccionado={prospSel} onSeleccionar={(id) => setProspSel(id)} posicion={prospPos} modo={prospModo} onElegirPunto={prospElegirPunto} vista={prospVista} />
+                        </React.Suspense>
+                      </ErrorMapa>
+                    </div>
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-neutral-700" data-rf-no>
+                      {Object.entries(ESTADOS_PROSPECCION).map(([k, e]) => <span key={k} className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full inline-block" style={{ background: e.color }} />{e.label}</span>)}
+                      <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full inline-block border-2 border-amber-500 bg-neutral-200" />Con estrellas</span>
+                    </div>
+                    {prospVer === 'visitados' && c.visitados === 0 && (
+                      <p className="text-sm font-semibold text-blue-800" data-rf-no>👋 Todavía no hay locales visitados: pon el switch en «Sin visitar» para ver el listado, o abre uno y apunta la visita.</p>
+                    )}
+                    {cercanos.length > 0 && (
+                      <div className="space-y-1.5" data-rf-no>
+                        <p className="text-xs font-bold uppercase tracking-wide text-neutral-600">Sin visitar más cerca de ti</p>
+                        {cercanos.map(({ local: l }) => filaLocalProsp(l))}
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {prospTab === 'lista' && (
+                  <div className="space-y-2" data-rf-no>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs font-semibold text-neutral-700">Ordenar:</span>
+                      {[['nombre', 'Nombre'], ['cerca', 'Más cerca'], ['proxima', 'Próximo paso'], ['ultima', 'Última visita'], ['prioridad', 'Prioridad'], ['rating', 'Valoración']].map(([k, t]) => (
+                        <button key={k} onClick={() => { setProspOrden(k); if (k === 'cerca' && !prospPos) prospSeguirPosicion(); }} className={chipProsp(prospOrden === k)}>{t}</button>
+                      ))}
+                      <span className="text-xs text-neutral-700 ml-auto">{prospOrdenados.length.toLocaleString('es-ES')} locales</span>
+                    </div>
+                    {prospOrdenados.slice(0, prospLimite).map(l => filaLocalProsp(l, (l.proxima_accion && ESTADOS_ABIERTOS.includes(estadoLocalProsp(l))) || l.ultima_visita ? (
+                      <p className="text-[11px] text-neutral-700 mt-0.5">{l.ultima_visita ? `Última visita ${haceCuanto(l.ultima_visita)}` : ''}{l.ultima_visita && l.proxima_accion ? ' · ' : ''}{l.proxima_accion && ESTADOS_ABIERTOS.includes(estadoLocalProsp(l)) ? <span className={diasHastaFecha(l.proxima_accion) <= 0 ? 'text-red-700 font-semibold' : 'text-amber-700 font-semibold'}>volver {textoCuando(l.proxima_accion)}</span> : ''}</p>
+                    ) : null))}
+                    {prospOrdenados.length > prospLimite && <Button variant="secondary" className="w-full" onClick={() => setProspLimite(n => n + 200)}>Ver más ({(prospOrdenados.length - prospLimite).toLocaleString('es-ES')} más)</Button>}
+                    {!prospOrdenados.length && <p className="text-sm text-neutral-700 p-4 text-center">No hay locales con estos filtros.</p>}
+                  </div>
+                )}
+
+                {prospTab === 'zonas' && (
+                  <div className="space-y-2">
+                    <p className="text-sm text-neutral-700">Cobertura por código postal: cuántos locales hay y cuántos se han visitado. Arriba, las zonas con más por visitar.</p>
+                    <div className="overflow-x-auto rounded-2xl border border-neutral-200 bg-white">
+                      <table className="w-full text-sm">
+                        <thead className="bg-neutral-50 text-neutral-700"><tr><th className="text-left p-2">CP</th><th className="text-left p-2">Zona</th><th className="text-right p-2">Locales</th><th className="text-right p-2">Sin visitar</th><th className="text-right p-2">Visitados</th><th className="text-left p-2 min-w-[120px]">Cobertura</th><th className="text-right p-2">Interesados</th><th className="text-right p-2">Clientes</th><th className="text-left p-2">Última visita</th><th className="p-2"></th></tr></thead>
+                        <tbody>
+                          {prospZonas.map(z => (
+                            <tr key={z.cp} className="border-t border-neutral-100">
+                              <td className="p-2 font-bold">{z.cp}</td>
+                              <td className="p-2">{[z.barrio, z.municipio].filter(Boolean).join(' · ')}</td>
+                              <td className="p-2 text-right">{z.total}</td>
+                              <td className="p-2 text-right">{z.pendientes}</td>
+                              <td className="p-2 text-right">{z.visitados}</td>
+                              <td className="p-2"><div className="flex items-center gap-2"><div className="flex-1 h-2 rounded-full bg-neutral-100 overflow-hidden"><div className="h-full bg-green-500" style={{ width: `${Math.round(z.cobertura * 100)}%` }} /></div><span className="text-xs font-semibold w-9 text-right">{Math.round(z.cobertura * 100)} %</span></div></td>
+                              <td className="p-2 text-right">{z.interesados || ''}</td>
+                              <td className="p-2 text-right">{z.clientes || ''}</td>
+                              <td className="p-2 text-xs">{z.ultimaVisita ? haceCuanto(z.ultimaVisita) : ''}</td>
+                              <td className="p-2">{z.cp !== 'sin CP' && <button onClick={() => { setProspCP(z.cp); setProspTab('mapa'); if (z.centro) setProspVista({ limites: prospFiltrados.filter(l => l.codigo_postal === z.cp && l.lat != null).map(l => [Number(l.lat), Number(l.lng)]), t: Date.now() }); }} className="text-xs font-semibold text-orange-700 hover:underline whitespace-nowrap">Ver en el mapa</button>}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {prospTab === 'seguimiento' && (() => {
+                  const hace14 = fechaDentroDe(-13);
+                  const recientes = prospVisitas.filter(v => new Date(v.fecha) >= new Date(hace14 + 'T00:00:00'));
+                  const porDia = {};
+                  for (const v of recientes) { if (v.resultado === 'nota') continue; const d = new Date(v.fecha); const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; porDia[k] = (porDia[k] || 0) + 1; }
+                  const dias = Array.from({ length: 14 }, (_, i) => fechaDentroDe(i - 13));
+                  const maxDia = Math.max(1, ...dias.map(d => porDia[d] || 0));
+                  const semana = recientes.filter(v => v.resultado !== 'nota' && new Date(v.fecha) >= new Date(fechaDentroDe(-6) + 'T00:00:00'));
+                  const ultimas = prospVisitas.slice().sort((a, b) => String(b.fecha).localeCompare(String(a.fecha))).slice(0, 15);
+                  return (
+                    <div className="space-y-4">
+                      <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                        <div className="p-3 rounded-2xl border border-red-200 bg-red-50"><p className="text-2xl font-black text-red-700">{prospSeguimiento.hoyToca.length}</p><p className="text-xs font-semibold text-red-800">toca hoy o atrasados</p></div>
+                        <div className="p-3 rounded-2xl border border-amber-200 bg-amber-50"><p className="text-2xl font-black text-amber-700">{prospSeguimiento.proximos.length}</p><p className="text-xs font-semibold text-amber-800">en los próximos 7 días</p></div>
+                        <div className="p-3 rounded-2xl border border-blue-200 bg-blue-50"><p className="text-2xl font-black text-blue-700">{semana.length}</p><p className="text-xs font-semibold text-blue-800">visitas en 7 días</p></div>
+                        <div className="p-3 rounded-2xl border border-green-200 bg-green-50"><p className="text-2xl font-black text-green-700">{semana.filter(v => v.muestra).length}</p><p className="text-xs font-semibold text-green-800">muestras en 7 días</p></div>
+                      </div>
+                      <div className="p-3 rounded-2xl border border-neutral-200 bg-white" data-rf-no>
+                        <p className="text-xs font-bold uppercase tracking-wide text-neutral-600 mb-2">Visitas por día (14 días)</p>
+                        <div className="flex items-end gap-1 h-20">
+                          {dias.map(d => (
+                            <div key={d} className="flex-1 flex flex-col items-center justify-end h-full" title={`${formatDate(d)}: ${porDia[d] || 0}`}>
+                              <div className="w-full rounded-t bg-orange-400" style={{ height: `${(porDia[d] || 0) / maxDia * 100}%`, minHeight: porDia[d] ? 3 : 0 }} />
+                              <span className="text-[9px] text-neutral-500 mt-0.5">{Number(d.slice(8))}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="space-y-1.5" data-rf-no>
+                        <p className="text-xs font-bold uppercase tracking-wide text-red-700">🔴 Toca hoy (y atrasados)</p>
+                        {prospSeguimiento.hoyToca.length ? prospSeguimiento.hoyToca.map(l => filaLocalProsp(l, <p className="text-[11px] mt-0.5 text-red-700 font-semibold">{textoCuando(l.proxima_accion)}{l.proxima_accion_nota ? ` · ${l.proxima_accion_nota}` : ''}</p>)) : <p className="text-sm text-neutral-700">Nada pendiente para hoy. 👌</p>}
+                      </div>
+                      {prospSeguimiento.proximos.length > 0 && (
+                        <div className="space-y-1.5" data-rf-no>
+                          <p className="text-xs font-bold uppercase tracking-wide text-amber-700">🟡 Próximos 7 días</p>
+                          {prospSeguimiento.proximos.map(l => filaLocalProsp(l, <p className="text-[11px] mt-0.5 text-amber-700 font-semibold">{textoCuando(l.proxima_accion)}{l.proxima_accion_nota ? ` · ${l.proxima_accion_nota}` : ''}</p>))}
+                        </div>
+                      )}
+                      {prospSeguimiento.sinFecha.length > 0 && (
+                        <div className="space-y-1.5" data-rf-no>
+                          <p className="text-xs font-bold uppercase tracking-wide text-orange-700">⚠️ Interesados o por volver sin fecha</p>
+                          {prospSeguimiento.sinFecha.slice(0, 30).map(l => filaLocalProsp(l))}
+                        </div>
+                      )}
+                      {ultimas.length > 0 && (
+                        <div className="space-y-1.5" data-rf-no>
+                          <p className="text-xs font-bold uppercase tracking-wide text-neutral-600">Últimas visitas</p>
+                          {ultimas.map(v => { const l = prospPorId.get(v.local_id); return l ? <div key={v.id}>{filaLocalProsp(l, <p className="text-[11px] mt-0.5 text-neutral-700">{RESULTADOS_VISITA.find(x => x.id === v.resultado)?.emoji} {formatDate(v.fecha)}{v.hecho_por ? ` · ${v.hecho_por}` : ''}{v.notas ? ` · ${v.notas.slice(0, 80)}` : ''}</p>)}</div> : null; })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {local && (
+                <div className="fixed inset-x-0 bottom-0 z-40 max-h-[62vh] overflow-y-auto rounded-t-3xl bg-white shadow-2xl border-t border-neutral-200 p-4 pb-8 md:sticky md:top-4 md:z-auto md:w-[380px] md:shrink-0 md:max-h-[calc(100vh-6rem)] md:rounded-2xl md:border md:shadow-sm md:pb-4" data-rf-no>
+                  <div className="md:hidden w-10 h-1 rounded-full bg-neutral-300 mx-auto -mt-1 mb-3" />
+                  {ficha}
+                </div>
+              )}
+            </div>
+
+            {!esLector && (importaciones.length > 0 || pendientesCRM > 0) && (
+              <details className="rounded-2xl border border-neutral-200 bg-white" data-rf-no>
+                <summary className="px-4 py-3 text-sm font-semibold text-neutral-800 cursor-pointer">Importaciones y CRM</summary>
+                <div className="px-4 pb-4 space-y-2">
+                  {pendientesCRM > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-xl bg-emerald-50 border border-emerald-200">
+                      <span className="text-sm text-emerald-900">{prospCRM.clientes.length} clientes y {prospCRM.leads.length} leads de restaurantes del CRM no están en el mapa.</span>
+                      <Button size="sm" variant="success" onClick={prospTraerCRM} disabled={prospTrayendo}>{prospTrayendo ? <Loader2 size={14} className="animate-spin" /> : <MapPin size={14} />} Traerlos</Button>
+                    </div>
+                  )}
+                  {importaciones.map(([et, n]) => (
+                    <div key={et} className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-xl bg-neutral-50 border border-neutral-200">
+                      <span className="text-sm text-neutral-800">{et} · {n.toLocaleString('es-ES')} locales</span>
+                      <button onClick={() => prospDeshacerImportacion(et)} className="text-xs font-semibold text-red-700 hover:underline">Deshacer (los que no se han tocado)</button>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+          </>
+        )}
+      </div>
+    );
+  };
 
   // V132: quién tiene el ERP abierto ahora (Realtime Presence: va por el websocket, no lee ni escribe la base de
   // datos). Solo viaja el id del usuario y si está usando la pestaña; el nombre se busca en user_profiles.
@@ -7755,7 +9104,8 @@ ${pedidoLinea ? `^FO260,258
   };
 
   // ==================== FORMS ====================
-  const ClienteForm = ({ cliente, onSave, onCancel }) => {
+  // V142: `prefill` = cliente nuevo con datos ya puestos (desde un local de Prospección); no usa el borrador guardado
+  const ClienteForm = ({ cliente, prefill = null, onSave, onCancel }) => {
     const initialForm = cliente || { 
       nombre: '', tipo: 'restaurante', contacto: '', email: '', telefono: '', 
       direccion: '', codigo_postal: '', ciudad: 'Madrid', zona: 'centro', 
@@ -7769,12 +9119,13 @@ ${pedidoLinea ? `^FO260,258
       sepa_mandato_fecha: '',
       sepa_tipo: 'B2B',
       plazo_pago_dias: PLAZO_PAGO_DEFECTO, // V99
+      ...(prefill || {}), // V142
     };
     
     const [form, setForm, clearFormStorage] = useFormPersistence(
       `cliente_${cliente?.id || 'new'}`,
       initialForm,
-      !cliente
+      !cliente && !prefill // V142
     );
 
     // Contactos adicionales del cliente
@@ -7813,14 +9164,19 @@ ${pedidoLinea ? `^FO260,258
       setContactosAdicionales(contactosAdicionales.filter((_, i) => i !== idx));
     };
     
-    const handleSaveWithClear = async (formData) => { 
+    const handleSaveWithClear = async (formData) => {
+      // V142: una fecha vacía ("") no es una fecha: el alta de un cliente nuevo fallaba siempre
+      // («invalid input syntax for type date»), porque el formulario empieza con sepa_mandato_fecha = ''
+      formData = { ...formData };
+      for (const k of ['sepa_mandato_fecha', 'mandato_fecha_firma']) if (formData[k] === '') formData[k] = null;
       clearFormStorage();
-      
+
       // Guardar el cliente primero (lo hace onSave del padre)
       const result = await onSave(formData);
       
       // Si tenemos contactos adicionales y el cliente se guardó (tenemos id)
-      const clienteId = cliente?.id || result?.id;
+      // V142: handleSave devuelve el id (número): con `result?.id` los contactos de un cliente nuevo no se guardaban
+      const clienteId = cliente?.id || (result && typeof result === 'object' ? result.id : result);
       if (clienteId && contactosAdicionales.length > 0) {
         for (const c of contactosAdicionales) {
           // Solo guardar si tiene al menos nombre
@@ -13507,7 +14863,12 @@ ${pedidoLinea ? `^FO260,258
           <div><h1 className="text-3xl font-black text-neutral-900">Leads</h1><p className="text-neutral-500 font-medium">{leads.length} registros</p></div>
           <ViewSwitcher view={viewLeads} setView={setViewLeads} onExport={() => exportToExcel(filtered, 'leads', exportColumns)} showMap onMapToggle={() => setViewLeads('map')} />
         </div>
-        <MapView items={leads} type="leads" />
+        {/* V142: el mapa de verdad (todos los restaurantes, visitados y por visitar) está en Prospección */}
+        <Card className="p-6 text-center" data-rf-no>
+          <p className="text-lg font-bold text-neutral-900">🗺️ El mapa está en Prospección</p>
+          <p className="text-sm text-neutral-700 mt-1 max-w-lg mx-auto">Allí salen en un mapa real los restaurantes del listado, los visitados y los que faltan, con sus visitas, la cobertura por código postal y la ruta a pie.</p>
+          <Button className="mx-auto mt-4" onClick={() => setActiveSection('prospeccion')}><MapPin size={18} /> Abrir Prospección</Button>
+        </Card>
       </div>
     );
 
@@ -35136,6 +36497,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
           <NavItem icon={Calendar} label="Calendario" section="calendario" badge={tareasPendientes} />
           <div className="pt-3 mt-3 border-t border-neutral-700">{sidebarOpen && <p className="text-[10px] text-neutral-500 px-4 mb-2 uppercase tracking-wider">Comercial</p>}</div>
           <NavItem icon={Target} label="Leads" section="leads" badge={leadsNuevos} />
+          <NavItem icon={MapPin} label="Prospección" section="prospeccion" badge={prospHoyToca} />{/* V142 */}
           <NavItem icon={Gift} label="Muestras" section="muestras" badge={muestras.filter(m => m.estado === 'pendiente').length} />
           <NavItem icon={Users} label="Clientes" section="clientes" />
           <NavItem icon={ClipboardList} label="Presupuestos" section="presupuestos" badge={presupuestos.filter(p => p.estado === 'pendiente').length} />
@@ -35567,6 +36929,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
           {seccionVisible === 'dashboard' && renderDashboard()}
           {seccionVisible === 'calendario' && renderCalendario()}
           {seccionVisible === 'leads' && renderLeads()}
+          {seccionVisible === 'prospeccion' && renderProspeccion()}{/* V142 */}
           {seccionVisible === 'muestras' && renderMuestras()}
           {seccionVisible === 'clientes' && renderClientes()}
           {seccionVisible === 'presupuestos' && renderPresupuestos()}
@@ -35600,6 +36963,10 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
       
       {/* Panel de seguimiento de lead (prospecting) */}
       {leadSeguimiento && <LeadSeguimientoPanel lead={leadSeguimiento} onClose={() => setLeadSeguimiento(null)} />}
+      {/* V142: Prospección (importar el listado, alta/edición de un local y alta de cliente desde un local) */}
+      {prospImportar && <Modal title="Importar listado de locales" onClose={() => setProspImportar(false)} size="max-w-4xl"><ImportadorProspeccion clavesExistentes={prospClaves} onImportar={prospImportarLocales} onCancelar={() => setProspImportar(false)} crm={{ pendientes: prospCRM.clientes.length + prospCRM.leads.length, traer: prospTraerCRM, trayendo: prospTrayendo }} /></Modal>}
+      {prospEditar && <Modal title={prospEditar.id ? `Editar · ${prospEditar.nombre}` : 'Nuevo local'} onClose={() => setProspEditar(null)}><LocalProspeccionForm key={prospEditar.id || 'nuevo'} local={prospEditar} onGuardar={prospGuardarLocal} onCancelar={() => setProspEditar(null)} /></Modal>}
+      {prospClienteDe && <Modal title={`Nuevo cliente · ${prospClienteDe.local.nombre}`} onClose={() => setProspClienteDe(null)}><ClienteForm prefill={prospClienteDe.prefill} onSave={prospGuardarCliente} onCancel={() => setProspClienteDe(null)} /></Modal>}
       {showModal === 'producto' && <Modal title={editingItem ? 'Editar Producto' : 'Nuevo Producto'} onClose={() => { setShowModal(null); setEditingItem(null); }}><ProductoForm producto={editingItem} onSave={form => handleSave('productos', form, editingItem?.id)} onCancel={() => { setShowModal(null); setEditingItem(null); }} /></Modal>}
       {showModal === 'pedido' && <Modal title={editingItem ? 'Editar Pedido' : 'Nuevo Pedido'} onClose={() => { setShowModal(null); setEditingItem(null); }} size="max-w-3xl"><PedidoForm pedido={editingItem} onSave={handleCreatePedido} onCancel={() => { setShowModal(null); setEditingItem(null); }} /></Modal>}
       {showModal === 'gasto' && <Modal title={editingItem?.id ? 'Editar Gasto' : editingItem?._factura_recibida_id ? '📥 Registrar factura recibida' : 'Nuevo Gasto'} onClose={() => { setShowModal(null); setEditingItem(null); }}><GastoForm gasto={editingItem} onSave={async form => {

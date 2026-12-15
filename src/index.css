@@ -138,3 +138,15 @@ body {
   background-size: 200% 100%;
   animation: shimmer 1.5s infinite;
 }
+
+/* V142: nombres de los locales en el mapa de Prospección (a partir del zoom 17) */
+.leaflet-tooltip.rf-etiqueta-local {
+  background: rgba(255, 255, 255, 0.85);
+  border: 0;
+  box-shadow: none;
+  padding: 0 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #1f2937;
+}
+.leaflet-tooltip.rf-etiqueta-local::before { display: none; }

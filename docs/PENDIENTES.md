@@ -49,6 +49,12 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 - Pasos: desplegar la función (`supabase functions deploy siembra-diaria --no-verify-jwt`), revisar los secrets `RESEND_API_KEY` y `SLACK_WEBHOOK_URL`, ejecutar `supabase/sql/historico/ROOTFLOW-SQL-V71-SIEMBRA-DIARIA.sql` (ya lleva el project ref puesto) y probar con `?force=1`.
 - El email ya puede salir: Resend funciona desde el 27-oct.
 
+## 2b. 🟠 Prospección (V142): ponerla en marcha
+
+- Ejecutar el SQL V142 (`supabase/sql/ROOTFLOW-SQL-V142-PROSPECCION.sql`) y subir la V142 a producción (falta el OK de Peri). El paso 8 del SQL añade «Prospección» a quien ya ve Leads con una lista de secciones propia (Nico y Guzmán); la cuenta de Instinct la puede consultar (`lector_habilitar`).
+- Importar el Excel de los 5.000 bares y restaurantes (Prospección → Importar listado). Con el conector de Drive no se encuentra en la carpeta compartida: subirlo desde el ordenador. Se sitúan en el mapa solos con CartoCiudad: unos 15-20 minutos con el ERP abierto (se puede pausar y seguir otro día).
+- Siguiente paso del CRM pedido por Peri («cosas de ARM»): salud de cada cliente (frecuencia y caída de pedidos, días sin pedir), aviso de clientes en riesgo y próxima acción por cliente.
+
 ## 3. 🟠 Líneas de negocio (V84): ponerlas en marcha
 
 - Hecho (27-oct): SQL V84 ejecutado. 7 clientes en distribución y 5 en restaurantes (uno de ellos sin nombre).
