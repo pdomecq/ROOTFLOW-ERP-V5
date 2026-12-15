@@ -17,8 +17,7 @@ Todo lo de esta guía está probado en un entorno de pruebas con una copia del e
 | Listar y descargar archivos con su sesión: documentos corporativos y facturas de gasto | Cobrar o pagar (Stripe), conectar o sincronizar el banco, leer facturas con IA (cuesta dinero y escribe) |
 | Exportar: Excel desde la web; JSON o CSV por la API | Ajustes, usuarios y permisos, historial de cambios (`audit_log`) |
 | Ver el estado del banco, de Stripe, de los envíos de facturas, de los recordatorios y de la IA de facturas | Ver credenciales (ver la lista de abajo) |
-| Recibir los avisos en vivo de las tablas que puede leer | Por defecto, IBAN de clientes y remesas, y DNI de las compras a particulares (se pueden abrir, ver §8) |
-| | Crear enlaces firmados de archivos: se descargarían sin sesión y seguirían valiendo después de desactivarla |
+| Recibir los avisos en vivo de las tablas que puede leer | Crear enlaces firmados de archivos: se descargarían sin sesión y seguirían valiendo después de desactivarla |
 
 **Credenciales que nunca ve:**
 - `config_privada`: claves del banco y de Stripe, y el secreto de las tareas.
@@ -26,6 +25,11 @@ Todo lo de esta guía está probado en un entorno de pruebas con una copia del e
 - Los tokens del área de cliente.
 - Los identificadores de Stripe.
 - Los logs de emails, Slack y Stripe.
+
+**Datos personales que sí ve** (lo decidió Peri el 15-dic-2026; para cerrarlos, §8):
+- El IBAN de los clientes (`clientes.iban` y `sepa_iban`) y de las remesas SEPA (`remesas_sepa_items.iban_deudor`).
+- El DNI de los vendedores y firmantes de las compras a particulares.
+- Los documentos corporativos: escrituras, contratos y copias del DNI de los socios.
 
 **Tablas que lee, por módulo** (las da `lector_columnas()`):
 
@@ -144,7 +148,7 @@ curl -s -I "$URL/rest/v1/facturas?select=id" -H "apikey: $ANON" -H "Authorizatio
 Cómo afinar las consultas:
 - **Filtros**: `eq.`, `neq.`, `gt.`, `gte.`, `lt.`, `lte.`, `ilike.*texto*`, `in.(a,b)`, `is.null`. Orden con `order=columna.desc`. Es la sintaxis de PostgREST.
 - **Paginación**: como mucho 1.000 filas por petición. Para más, `&limit=1000&offset=1000` o la cabecera `Range: 1000-1999`.
-- **Tablas con columnas cerradas** (`clientes`, `compras_particulares`, `remesas_sepa_items`): `select=*` da el error `42501`. Hay que pedir las columnas que devuelve `lector_columnas`.
+- **`clientes`** tiene columnas cerradas (el token del área de cliente y los identificadores de Stripe): `select=*` da el error `42501`. Hay que pedir las columnas que devuelve `lector_columnas`.
 - Cada consulta tiene como mucho **20 s**.
 
 **PDF de una factura o un albarán** (con `"tipo":"albaran"` para albaranes):
@@ -229,9 +233,10 @@ Ya no puede iniciar sesión ni renovarla («User is banned»).
 | Qué | Cómo |
 |---|---|
 | Tabla nueva | `SELECT lector_habilitar('tabla');`. Sin algunas columnas: `SELECT lector_habilitar('tabla', ARRAY['col1','col2']);`. Exige RLS y se niega con las tablas de credenciales o administración. Para cerrarla: `SELECT lector_deshabilitar('tabla');` |
-| Columna nueva en una tabla con columnas cerradas (`clientes`, `compras_particulares`, `remesas_sepa_items`) | No la ve hasta repetir `lector_habilitar` con su lista de columnas cerradas (están en el SQL V141) |
-| Ver el IBAN de los clientes | `SELECT lector_habilitar('clientes', ARRAY['portal_token','stripe_customer_id','stripe_payment_method_id','stripe_mandate_id']);` (abre el IBAN; los tokens y Stripe siguen cerrados) |
-| Ver el DNI de las compras a particulares / el IBAN de las remesas | `SELECT lector_habilitar('compras_particulares');` / `SELECT lector_habilitar('remesas_sepa_items');` |
+| Columna nueva en `clientes` (la única tabla con columnas cerradas) | No la ve hasta repetir `SELECT lector_habilitar('clientes', ARRAY['portal_token','stripe_customer_id','stripe_payment_method_id','stripe_mandate_id']);` |
+| Cerrar otra vez el IBAN de los clientes | `SELECT lector_habilitar('clientes', ARRAY['portal_token','stripe_customer_id','stripe_payment_method_id','stripe_mandate_id','iban','sepa_iban']);` |
+| Cerrar el DNI de las compras a particulares / el IBAN de las remesas | `SELECT lector_habilitar('compras_particulares', ARRAY['vendedor_dni','firmante_dni']);` / `SELECT lector_habilitar('remesas_sepa_items', ARRAY['iban_deudor']);` |
+| Cerrar los documentos corporativos | `SELECT lector_deshabilitar('documentos_corporativos');` y quitar `'documentos-corporativos'` de las políticas `lector_leer_archivos` y `lector_ver_buckets` (sección 4 del SQL V141) |
 | Sección nueva de la web | Añadirla a `SECCIONES_ERP` y, si la debe ver, a `ROLES_ERP.lector.secciones` (`src/App.jsx`) |
 | Consulta nueva de una Edge Function | Añadir la acción a `REGLAS.lector` de la función y a `FUNCIONES_LECTOR` (`src/soloLectura.js`), y ejecutar `node scripts/comprobar-acceso-funciones.cjs`. Solo acciones que no escriban, envíen, cobren ni gasten dinero |
 | Edge Function nueva | Usar `quienLlama` / `permitido` / `rechazo` de `acceso.js` con sus `REGLAS` (sin `lector`, cerrada para la cuenta); copiar `acceso.js` con `node scripts/comprobar-acceso-funciones.cjs --copiar` |
@@ -263,4 +268,4 @@ Después de cualquier cambio, `SELECT * FROM lector_revision() WHERE tipo = 'ALE
 - **Web**:
   - `src/soloLectura.js`, en el `fetch` del cliente de Supabase: pide solo las columnas que puede leer y no deja salir escrituras, envíos ni enlaces firmados.
   - En `MainApp`, `esLector`: el aviso de arriba, sin Ajustes y sin las tareas automáticas que escriben (recurrentes, envíos, último acceso, aviso de siembra, corrección de facturas).
-- **Pruebas** (entorno local con Supabase, las funciones en Deno y la web en Chromium): BD 100/100, revocación y bloqueo 16/16, tiempo real ✔, funciones 81/81, SII 10/10, filtro de la web 69/69, navegador 44/44, ejemplos de esta guía 19/19 y `lector_revision()` sin alertas.
+- **Pruebas** (entorno local con Supabase, las funciones en Deno y la web en Chromium): BD 96/96, revocación y bloqueo 16/16, tiempo real ✔, funciones 81/81, SII 10/10, filtro de la web 70/70, navegador 44/44, ejemplos de esta guía 19/19 y `lector_revision()` sin alertas.

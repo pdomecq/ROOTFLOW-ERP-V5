@@ -14,8 +14,8 @@
 --    Las tablas nuevas NO le dan acceso solas: Supabase solo concede permisos a anon/authenticated/service_role.
 --    Para abrir una tabla nueva:  SELECT lector_habilitar('tabla');   ·  para cerrarla: lector_deshabilitar('tabla').
 -- 3) Nunca ve: credenciales (config_privada, webhooks de Slack), el historial (audit_log), los logs de envíos,
---    los tokens del área de cliente ni los identificadores de Stripe. Tampoco, salvo que se habilite,
---    el IBAN de clientes y remesas ni el DNI de las compras a particulares (ver la guía).
+--    los tokens del área de cliente ni los identificadores de Stripe. Sí ve (decisión de Peri del 15-dic-2026)
+--    el IBAN de clientes y remesas y el DNI de las compras a particulares; para cerrarlos, ver la guía §8.
 --    De ajustes_sistema solo las claves de la lista; de user_profiles solo su propio perfil.
 -- 4) Archivos: puede listar y descargar con su sesión (no subir, cambiar, borrar ni crear enlaces firmados) en
 --    documentos-corporativos y facturas-gastos.
@@ -202,8 +202,8 @@ DECLARE
   -- notificaciones_config, audit_log, email_log, slack_log, stripe_eventos, usuarios (credenciales, historial y logs).
   completas text[] := ARRAY[
     'albaran_pedidos', 'albaranes', 'alertas', 'alias_banco_cliente', 'aportaciones_socios', 'asiento_lineas',
-    'asientos_contables', 'ausencias_socios', 'cliente_contactos', 'compras_material', 'condiciones_ambientales',
-    'contactos_desarrollo', 'documentos_corporativos', 'etiquetas_generadas', 'eventos_calendario',
+    'asientos_contables', 'ausencias_socios', 'cliente_contactos', 'compras_material', 'compras_particulares',
+    'condiciones_ambientales', 'contactos_desarrollo', 'documentos_corporativos', 'etiquetas_generadas', 'eventos_calendario',
     'extractos_bancarios', 'facturas', 'facturas_recibidas', 'facturas_semanales', 'gastos', 'historico_precios',
     'insumo_movimientos', 'insumos', 'interacciones_desarrollo', 'lead_actividades', 'leads', 'lote_bandejas',
     'lote_movimientos', 'lotes', 'mandatos_sepa', 'mapeo_categorias_coste', 'materiales', 'mermas', 'mezclas',
@@ -211,7 +211,7 @@ DECLARE
     'pedido_items', 'pedidos', 'pedidos_recurrentes', 'pedidos_recurrentes_items', 'planes_produccion',
     'plantillas_turnos', 'presupuesto_items', 'presupuestos', 'productos', 'proveedores', 'racks_config',
     'recetas_produccion', 'recibos_tpv', 'recordatorios_cobro', 'recuentos_material', 'reembolsos_socios',
-    'remesas_sepa', 'sii_envios', 'socios', 'solicitudes_cliente', 'tareas', 'tareas_calendario', 'tarifas_cliente',
+    'remesas_sepa', 'remesas_sepa_items', 'sii_envios', 'socios', 'solicitudes_cliente', 'tareas', 'tareas_calendario', 'tarifas_cliente',
     'turnos', 'variedades'];
 BEGIN
   FOREACH t IN ARRAY completas LOOP
@@ -221,11 +221,10 @@ BEGIN
     END IF;
     PERFORM public.lector_habilitar(t);
   END LOOP;
-  -- Con columnas fuera: token del área de cliente e identificadores de Stripe (credenciales: nunca),
-  -- IBAN y DNI de terceros (datos sensibles: se pueden abrir, ver la guía)
-  PERFORM public.lector_habilitar('clientes', ARRAY['portal_token', 'stripe_customer_id', 'stripe_payment_method_id', 'stripe_mandate_id', 'iban', 'sepa_iban']);
-  PERFORM public.lector_habilitar('compras_particulares', ARRAY['vendedor_dni', 'firmante_dni']);
-  PERFORM public.lector_habilitar('remesas_sepa_items', ARRAY['iban_deudor']);
+  -- Clientes sin el token del área de cliente ni los identificadores de Stripe (credenciales: nunca).
+  -- El IBAN (clientes.iban, sepa_iban, remesas_sepa_items.iban_deudor) y el DNI de las compras a particulares
+  -- SÍ se ven (decisión del 15-dic-2026). Para cerrarlos de nuevo, ver la guía §8.
+  PERFORM public.lector_habilitar('clientes', ARRAY['portal_token', 'stripe_customer_id', 'stripe_payment_method_id', 'stripe_mandate_id']);
 END $$;
 
 -- Ajustes: solo estas claves (si algún día se guarda una clave secreta en ajustes_sistema, no la verá)
