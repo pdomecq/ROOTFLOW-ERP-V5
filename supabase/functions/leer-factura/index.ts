@@ -14,18 +14,25 @@
 //   { accion: 'estado' }                  → V87: { ia: true/false } si está el secret ANTHROPIC_API_KEY
 //   { accion: 'lineas_gasto', gasto_id }  → V88: lee el PDF de un gasto ya registrado y devuelve sus líneas de
 //                                           material (semillas, sustrato, envases…) con el material del catálogo
-//   { accion: 'procesar_pendientes' }     → procesa las que estén en estado 'nueva' (sin login: solo
-//                                           trabaja con filas que ya están en la tabla, que solo pueden
-//                                           crear usuarios del ERP o la revisión del correo)
+//   { accion: 'procesar_pendientes' }     → procesa las que estén en estado 'nueva' (V141: con sesión del ERP
+//                                           o la cabecera de pg_cron; antes sin login)
 //   { accion: 'importar', token, email_message_id, email_de, email_asunto, email_fecha,
 //     archivo_nombre, archivo_mime, archivo_base64 }
 //                                         → la usa la revisión diaria del correo: mete una factura en la
 //                                           bandeja y la lee. Sin archivo_base64 deja un aviso para subirla
 //                                           a mano. El token está en la tabla config_privada (clave
 //                                           'token_importar_facturas'), que solo puede leer el servidor.
+//
+// V141: menos 'importar' (va con su token), todo exige sesión del ERP (acceso.js). La cuenta de solo lectura
+//       (Instinct) solo puede consultar 'estado': leer facturas con la IA cuesta dinero y escribe en la bandeja.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 import Anthropic from "npm:@anthropic-ai/sdk@1";
+import { quienLlama, permitido, rechazo } from "./acceso.js"; // V141 (copia de supabase/functions/_compartido)
+
+// V141: quién puede usar cada acción (lo que no está aquí no se permite)
+const REGLAS = { cron: ["procesar_pendientes"], erp: true, lector: ["estado"] };
+const ACCIONES_SESION = ["estado", "procesar_pendientes", "lineas_gasto", "procesar"];
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -36,7 +43,6 @@ const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
 const BUCKET = "facturas-gastos";
-const DOMINIO_ERP = "@rootflow.es";
 const MAX_POR_RONDA = 10;
 const MODELO = "claude-opus-5-5";
 const MIME_PDF = "application/pdf";
@@ -134,38 +140,28 @@ Deno.serve(async (req) => {
 
   const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
   try {
-    if (body?.accion === "estado") return json({ ok: true, ia: !!Deno.env.get("ANTHROPIC_API_KEY") }); // V87
-    if (body?.accion === "procesar_pendientes") {
+    if (body?.accion === "importar") return json(await importar(supabase, body));
+    // V141: el resto, con sesión del ERP o la cabecera de pg_cron (y la lista de la cuenta de solo lectura)
+    const accion = String(body?.accion || "");
+    if (!ACCIONES_SESION.includes(accion)) return json({ error: "Acción no válida" }, 400);
+    const quien = await quienLlama(req, supabase);
+    if (!permitido(quien, accion, REGLAS)) return rechazo(quien, corsHeaders);
+    if (accion === "estado") return json({ ok: true, ia: !!Deno.env.get("ANTHROPIC_API_KEY") }); // V87
+    if (accion === "procesar_pendientes") {
       const { data, error } = await supabase.from("facturas_recibidas").select("id").eq("estado", "nueva").order("id").limit(MAX_POR_RONDA);
       if (error) return json({ error: error.code === "42P01" ? "Falta ejecutar el SQL V85" : error.message }, 500);
       const resultados = [];
       for (const f of data || []) resultados.push(await procesar(supabase, f.id));
       return json({ ok: true, procesadas: resultados.length, resultados });
     }
-    if (body?.accion === "importar") return json(await importar(supabase, body));
-    if (body?.accion === "lineas_gasto") {
-      if (!(await usuarioERP(req, supabase))) return json({ error: "Solo para usuarios del ERP" }, 401);
-      return json(await lineasDeGasto(supabase, Number(body.gasto_id)));
-    }
-    if (body?.accion === "procesar") {
-      if (!(await usuarioERP(req, supabase))) return json({ error: "Solo para usuarios del ERP" }, 401);
-      return json(await procesar(supabase, Number(body.id)));
-    }
+    if (accion === "lineas_gasto") return json(await lineasDeGasto(supabase, Number(body.gasto_id)));
+    if (accion === "procesar") return json(await procesar(supabase, Number(body.id)));
     return json({ error: "Acción no válida" }, 400);
   } catch (e) {
     console.error("leer-factura", e);
     return json({ error: "Error inesperado: " + ((e as any)?.message || e) }, 500);
   }
 });
-
-async function usuarioERP(req: Request, supabase: any) {
-  const jwt = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
-  if (!jwt) return null;
-  const { data, error } = await supabase.auth.getUser(jwt);
-  const u = data?.user;
-  if (error || !u?.email || !u.email.toLowerCase().endsWith(DOMINIO_ERP) || !u.email_confirmed_at) return null;
-  return u.email;
-}
 
 const MAX_BASE64 = 20 * 1024 * 1024; // ~15 MB de archivo
 

@@ -11,8 +11,15 @@
 // Acciones (POST JSON):
 //   { accion: 'cron' }   → pg_cron diario (SQL V106): solo avisa de las vencidas sin avisar.
 //   { accion: 'ahora' }  → desde el ERP (usuario @rootflow.es con sesión): resumen de TODO lo vencido, ya.
+//
+// V141: 'cron' exige la cabecera x-rootflow-cron de pg_cron (o una sesión del ERP); antes la podía lanzar
+//       cualquiera. La cuenta de solo lectura (Instinct) no puede usar esta función: manda emails.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { quienLlama, permitido, rechazo } from "./acceso.js"; // V141 (copia de supabase/functions/_compartido)
+
+// V141: quién puede usar cada acción (lo que no está aquí no se permite)
+const REGLAS = { cron: ["cron"], erp: true };
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -41,12 +48,10 @@ Deno.serve(async (req) => {
   const accion = String(body?.accion || "cron");
 
   try {
-    if (accion === "ahora") {
-      const jwt = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
-      const { data } = await supabase.auth.getUser(jwt);
-      const email = data?.user?.email?.toLowerCase() || "";
-      if (!email.endsWith("@rootflow.es")) return json({ error: "Solo para usuarios del ERP" }, 401);
-    }
+    if (accion !== "cron" && accion !== "ahora") return json({ error: "Acción no válida" }, 400);
+    // V141: cabecera de pg_cron o sesión del ERP
+    const quien = await quienLlama(req, supabase);
+    if (!permitido(quien, accion, REGLAS)) return rechazo(quien, cors);
     const ajustes = async (clave: string) => (await supabase.from("ajustes_sistema").select("valor").eq("clave", clave).maybeSingle()).data?.valor || "";
 
     const hoy = new Date().toISOString().slice(0, 10);

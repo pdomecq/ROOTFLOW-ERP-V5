@@ -22,8 +22,19 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 ## 1. 🟠 Seguridad: lo que queda tras la V104
 
 - ✅ (V104) Las tablas ya solo se leen y modifican con sesión iniciada.
-- **SQL V140** (documentos corporativos privados): ejecutarlo **después** de publicar la V140 en producción; antes, la versión anterior dejaría de abrir los documentos.
-- **`facturas-gastos` sigue siendo público** (V140): ya no se puede listar sin sesión, pero quien tenga el enlace de una factura, extracto o justificante lo descarga sin sesión y el enlace no caduca. Pasarlo a privado como Documentos (V140: guardar la ruta, abrir con `createSignedUrl`) en todos los sitios que lo usan:
+- **V141, cuenta de solo lectura para Instinct**: desplegada el 15-dic (SQL, 7 funciones y web). Falta que Peri dé de alta la cuenta: usuario en Supabase Auth y rol «Solo lectura (Instinct)» en Ajustes → Usuarios. La contraseña solo va al almacén de secretos de Instinct. Pasos en `docs/INSTINCT-CUENTA-LECTURA.md` §3.
+- **Las Edge Functions aceptan a un usuario `@rootflow.es` desactivado** (ya pasaba antes de la V141). `acceso.js` mantiene la regla «email del dominio confirmado» para no cambiar los permisos de las demás cuentas.
+  - Arreglo: exigir también `user_profiles.activo` en `quienLlama` (tipo `erp`).
+  - `api/sii.js` sí mira `activo`, pero no comprueba `email_confirmed_at`.
+- **`user_profiles` se lee entero con cualquier sesión**: la política SELECT es `USING (true)` para `authenticated`. Con el registro abierto (ver más abajo), cualquiera que se cree una cuenta ve los emails, nombres y roles de todos los usuarios.
+  - Arreglo: limitarla a `usuario_activo()` o al propio perfil.
+  - La cuenta de solo lectura (V141) solo ve el suyo.
+- **Funciones antiguas que siguen publicadas en Supabase y no se usan**:
+  - `send-mail`, `swift-handler` y `supabase-functions-deploy-send-email`: plantillas «Hello …» sin efecto;
+  - `banco-diag`: responde 410.
+
+  Peri dio el OK el 15-dic. Hay que borrarlas a mano en Supabase → Edge Functions → la función → Delete, porque la herramienta de Claude no puede borrar funciones. No se puede deshacer.
+- **`facturas-gastos` sigue siendo público** (V140; también para la cuenta de solo lectura de la V141: las URLs de `gastos.factura_url` se abren sin sesión): ya no se puede listar sin sesión, pero quien tenga el enlace de una factura, extracto o justificante lo descarga sin sesión y el enlace no caduca. Pasarlo a privado como Documentos (V140: guardar la ruta, abrir con `createSignedUrl`) en todos los sitios que lo usan:
   - las 6 subidas de `App.jsx` (`.from('facturas-gastos')`), que hoy guardan `getPublicUrl`;
   - los enlaces `<a href>` a `factura_url` / `archivo_url` de gastos, facturas recibidas, extractos, recibos TPV y socios;
   - las descargas con `fetch` (el zip para la asesoría y los extractos);

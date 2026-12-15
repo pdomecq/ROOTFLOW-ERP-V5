@@ -24,8 +24,15 @@
 //             { accion: 'admin_cobrar', factura_id }              → cobra ya una factura
 //             { accion: 'admin_quitar', cliente_id }              → deja de cobrar por Stripe a ese cliente
 //   Programado: { accion: 'cron_cobros' }
+//
+// V141: cron_cobros exige la cabecera x-rootflow-cron de pg_cron (o una sesión del ERP); antes la podía lanzar
+//       cualquiera. La cuenta de solo lectura (Instinct) solo puede consultar el estado (admin_estado): nunca cobrar.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { quienLlama, permitido, rechazo } from "./acceso.js"; // V141 (copia de supabase/functions/_compartido)
+
+// V141: quién puede usar cada acción (lo que no está aquí no se permite; webhook y cliente van aparte)
+const REGLAS = { cron: ["cron_cobros"], erp: true, lector: ["admin_estado"] };
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -35,7 +42,6 @@ const corsHeaders = {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
 const env = (k: string) => Deno.env.get(k) || "";
-const DOMINIO_ERP = "@rootflow.es";
 const PORTAL_URL = () => env("PORTAL_URL") || "https://www.rootflow.es/area-cliente";
 const ESTADOS_PENDIENTE = ["pendiente", "vencida"];
 const MAX_COBROS_POR_EJECUCION = 40;
@@ -62,12 +68,14 @@ Deno.serve(async (req) => {
     let body: any;
     try { body = JSON.parse(raw || "{}"); } catch { return json({ error: "Petición no válida" }, 400); }
     const accion = String(body?.accion || "");
-    if (accion === "cron_cobros") return json({ ok: true, ...(await cobrarPendientes(supabase, "automatico")) });
     if (accion === "domiciliar") return json(await domiciliarDesdePortal(supabase, body));
     if (accion === "pagar") return json(await pagarDesdePortal(supabase, body)); // V93
-    if (!accion.startsWith("admin_")) return json({ error: "Acción no válida" }, 400);
-    const usuario = await usuarioERP(req, supabase);
-    if (!usuario) return json({ error: "Solo para usuarios del ERP" }, 401);
+    if (accion !== "cron_cobros" && !accion.startsWith("admin_")) return json({ error: "Acción no válida" }, 400);
+    // V141: cabecera de pg_cron o sesión del ERP (y la lista de la cuenta de solo lectura)
+    const quien = await quienLlama(req, supabase);
+    if (!permitido(quien, accion, REGLAS)) return rechazo(quien, corsHeaders);
+    const usuario = quien.email || "automatico";
+    if (accion === "cron_cobros") return json({ ok: true, ...(await cobrarPendientes(supabase, "automatico")) });
     if (accion === "admin_estado") return json(await estado(supabase));
     if (accion === "admin_enlace") return json(await enlaceAdmin(supabase, body, usuario));
     if (accion === "admin_cobrar") return json(await cobrarManual(supabase, body, usuario));
@@ -78,15 +86,6 @@ Deno.serve(async (req) => {
     return json({ error: String((e as any)?.message || e) }, 500);
   }
 });
-
-async function usuarioERP(req: Request, supabase: any) {
-  const jwt = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
-  if (!jwt) return null;
-  const { data, error } = await supabase.auth.getUser(jwt);
-  const u = data?.user;
-  if (error || !u?.email || !u.email.toLowerCase().endsWith(DOMINIO_ERP) || !u.email_confirmed_at) return null;
-  return u.email;
-}
 
 // ==================== API DE STRIPE ====================
 // Parámetros en form-urlencoded con objetos y listas anidados (a[b]=c, a[0]=x)

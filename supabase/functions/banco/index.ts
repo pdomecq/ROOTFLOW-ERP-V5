@@ -24,10 +24,17 @@
 //     { accion: 'admin_conciliar' }
 //     { accion: 'admin_confirmar', movimiento_id, factura_ids }   → cobro confirmado a mano (aprende el pagador)
 //     { accion: 'admin_marcar', movimiento_id, estado }           → 'ignorado' | 'otro' | 'pendiente'
+//
+// V141: cron_banco exige la cabecera x-rootflow-cron de pg_cron (o una sesión del ERP); antes la podía lanzar
+//       cualquiera. La cuenta de solo lectura (Instinct) solo puede consultar el estado (admin_estado).
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 import Anthropic from "npm:@anthropic-ai/sdk@1";
 import { conciliar, movimientosNuevos, ESTADOS_PENDIENTE } from "./conciliacion.js";
+import { quienLlama, permitido, rechazo } from "./acceso.js"; // V141 (copia de supabase/functions/_compartido)
+
+// V141: quién puede usar cada acción (lo que no está aquí no se permite)
+const REGLAS = { cron: ["cron_banco"], erp: true, lector: ["admin_estado"] };
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -37,7 +44,6 @@ const corsHeaders = {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
 const env = (k: string) => Deno.env.get(k) || "";
-const DOMINIO_ERP = "@rootflow.es";
 const EB_API = "https://api.enablebanking.com";
 const MODELO = "claude-opus-5-5";
 const MAX_BASE64 = 20 * 1024 * 1024;
@@ -52,15 +58,17 @@ Deno.serve(async (req) => {
   const supabase = createClient(env("SUPABASE_URL"), env("SUPABASE_SERVICE_ROLE_KEY"));
   const accion = String(body?.accion || "");
   try {
+    if (accion !== "cron_banco" && !accion.startsWith("admin_")) return json({ error: "Acción no válida" }, 400);
+    // V141: cabecera de pg_cron o sesión del ERP (y la lista de la cuenta de solo lectura)
+    const quien = await quienLlama(req, supabase);
+    if (!permitido(quien, accion, REGLAS)) return rechazo(quien, corsHeaders);
+    const usuario = quien.email || "automatico";
     if (accion === "cron_banco") {
       const sync = await sincronizarSiConectado(supabase);
       const conc = await conciliarTodo(supabase, "automatico");
       await avisarCaducidad(supabase);
       return json({ ok: true, sync, conciliacion: resumen(conc) });
     }
-    if (!accion.startsWith("admin_")) return json({ error: "Acción no válida" }, 400);
-    const usuario = await usuarioERP(req, supabase);
-    if (!usuario) return json({ error: "Solo para usuarios del ERP" }, 401);
     if (accion === "admin_estado") return json(await estado(supabase));
     if (accion === "admin_conectar") return json(await conectar(supabase, body));
     if (accion === "admin_callback") return json(await callback(supabase, body));
@@ -78,15 +86,6 @@ Deno.serve(async (req) => {
     return json({ error: String((e as any)?.message || e) }, 500);
   }
 });
-
-async function usuarioERP(req: Request, supabase: any) {
-  const jwt = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
-  if (!jwt) return null;
-  const { data, error } = await supabase.auth.getUser(jwt);
-  const u = data?.user;
-  if (error || !u?.email || !u.email.toLowerCase().endsWith(DOMINIO_ERP) || !u.email_confirmed_at) return null;
-  return u.email;
-}
 
 // ==================== AJUSTES Y CONFIG PRIVADA ====================
 async function leerPrivado(supabase: any, clave: string) {

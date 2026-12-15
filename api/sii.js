@@ -60,13 +60,17 @@ export default async function handler(req, res) {
   const { data: u } = jwt ? await supabase.auth.getUser(jwt) : { data: null };
   const email = u?.user?.email || '';
   if (!email.endsWith('@rootflow.es')) return res.status(401).json({ error: 'Solo para usuarios del ERP' });
-  const { data: perfil } = await supabase.from('user_profiles').select('activo').eq('email', email).maybeSingle();
+  const { data: perfil, error: errPerfil } = await supabase.from('user_profiles').select('activo, rol').eq('email', email).maybeSingle();
   if (perfil && perfil.activo === false) return res.status(403).json({ error: 'Usuario desactivado' });
+  // V141: la cuenta de solo lectura (Instinct) puede ver el estado, pero nunca enviar nada a la AEAT
+  const soloLectura = u?.user?.role === 'lector_erp' || perfil?.rol === 'lector';
 
   const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
   const cert = certificado();
   if (body.accion === 'estado') return res.json({ ok: !cert.error, error: cert.error || null, produccion: env('SII_PRODUCCION') === 'si' });
   if (body.accion !== 'enviar') return res.status(400).json({ error: 'Acción no válida' });
+  if (soloLectura) return res.status(403).json({ error: 'Cuenta de solo lectura: no puede enviar al SII', solo_lectura: true });
+  if (errPerfil) return res.status(503).json({ error: 'No se ha podido comprobar el usuario. Inténtalo de nuevo.' }); // V141: sin perfil no se envía
   if (cert.error) return res.status(400).json({ error: cert.error });
   const libro = body.libro === 'recibidas' ? 'recibidas' : 'emitidas';
   const entorno = body.entorno === 'produccion' ? 'produccion' : 'pruebas';

@@ -3,6 +3,12 @@
 // Necesita el secret: RESEND_API_KEY
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { createClient } from "npm:@supabase/supabase-js@2";
+import { quienLlama, permitido, rechazo } from "./acceso.js"; // V141 (copia de supabase/functions/_compartido)
+
+// V141: solo usuarios del ERP. Antes cualquiera con la clave pública (está en la web) podía mandar emails
+// en nombre de Rootflow. La cuenta de solo lectura (Instinct) tampoco: no envía nada a terceros.
+const REGLAS = { erp: true };
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -15,6 +21,11 @@ serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
+
+  // V141: control de acceso
+  const supabase = createClient(Deno.env.get('SUPABASE_URL') ?? '', Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '');
+  const quien = await quienLlama(req, supabase);
+  if (!permitido(quien, 'enviar', REGLAS)) return rechazo(quien, corsHeaders);
 
   try {
     const RESEND_API_KEY = Deno.env.get('RESEND_API_KEY');
