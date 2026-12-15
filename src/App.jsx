@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { Copy, ChevronsUpDown, ChevronsDownUp } from 'lucide-react'; // V133: plegar/desplegar todo
 import { LocateFixed, Footprints, MapPinned } from 'lucide-react'; // V142: mapa de prospección
+import { Mic } from 'lucide-react'; // V143: órdenes de producción
 import { reconstruirSaldos, resumenMensual, pagosRecurrentes, prevision as previsionTesoreria, saldoEn, diasCobro, clasificarMovimiento, TIPOS_MOVIMIENTO, planContabilizarBanco, lineasAsientoBanco, CONTRAPARTIDAS_BANCO, socioDeMovimiento, conciliacionMensual, GRUPOS_CONTRAPARTIDA, textoReglaSugerido, reglaDeMovimiento, conceptoLegible, detalleConcepto } from './tesoreria.js'; // V107 · V108 · V137
 import { EMPRESA, LOGO_URL, PORTAL_CLIENTE_URL } from './empresa.js'; // V82
 import { calcularRentabilidad, mesesEntre } from './rentabilidad.js'; // V86
@@ -32,6 +33,13 @@ import { activarPlegables, plegarTodos } from './plegables.js'; // V133: bloques
 import { FRECUENCIAS_RECURRENTE, DIAS_SEMANA, primeraEntrega, proximaEntregaDesde, proximasEntregas, entregasAGenerar, diaDeSemana, sumarDias } from './recurrentes.js'; // V90
 import { crearFetchSoloLectura, MENSAJE_SOLO_LECTURA, ROL_LECTOR_BD, esTokenLector } from './soloLectura.js'; // V141: cuenta de solo lectura (Instinct)
 import { ESTADOS_PROSPECCION, ESTADOS_ABIERTOS, estadoDe as estadoLocalProsp, esVisitado, normalizar as normalizarTexto, CAMPOS_IMPORTACION, leerHoja, prepararImportacion, geocodificarLocal, urlInversa, direccionDeInversa, distanciaKm, textoDistancia, resumenZonas, masCercanos, rutaGoogleMaps, comoLlegar, verEnGoogleMaps, emparejarConCRM, tipoClienteDeLocal, fechaDentroDe, DIAS_SEGUIMIENTO, claveLocal, cpValido, ordenarRuta, estadoDesdeLead } from './prospeccion.js'; // V142: prospección de restaurantes (mapa de Nico)
+import { FASES_LOTE, faseDeLote, loteActivo, refLote, celdasRack, ocupacionRacks, proponerHuecos, resumenHuecos, TIPOS_RACK, capacidadHueco, racksActivos as racksEnOrden } from './ubicaciones.js'; // V143: racks, baldas y huecos
+import { planificarOrden, textoResultado, agendaProduccion, textoAgenda, huecosDelPlan, NOMBRE_MOVIMIENTO, gramosTexto, fechaConDia, diasGerminacion as diasGerminacionLote } from './ordenesProduccion.js'; // V143: órdenes de producción (Guzmán y Muse)
+
+// V143: fecha local (Madrid) en AAAA-MM-DD; toISOString() da la de UTC y entre las 00:00 y la 01:00/02:00 sería la de ayer
+const fechaLocalISO = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const hoyLocalISO = () => fechaLocalISO(new Date());
+const diasEntreISO = (a, b) => Math.round((Date.parse(String(b).slice(0, 10) + 'T00:00:00Z') - Date.parse(String(a).slice(0, 10) + 'T00:00:00Z')) / 86400000); // V143: días entre dos fechas AAAA-MM-DD
 // V142: el mapa (Leaflet, ~150 KB) se descarga solo al abrir Comercial → Prospección
 const MapaProspeccion = React.lazy(() => import('./MapaProspeccion.jsx'));
 
@@ -849,6 +857,7 @@ const Modal = ({ title, children, onClose, size = "max-w-2xl" }) => (
 
 // V111: consejos de uso del ERP en la pantalla de carga (uno al azar, cambia cada 6 s si tarda)
 const CONSEJOS_ERP = [
+  ['🎙️', 'Producción → Órdenes: escribe o dicta «sembrar 6 bandejas de rábano verde» o «pasar a luz el 113» y el ERP te dice en qué rack, balda y hueco va cada bandeja. No apunta nada hasta que pulsas «Confirmar y apuntar».'], // V143
   ['🗺️', 'Comercial → Prospección: el mapa con los restaurantes de Madrid. Por defecto enseña los visitados; cambia a «Sin visitar» y pulsa «Ruta por los más cercanos» para salir a patear una zona.'], // V142
   ['🔒', 'Las escrituras, DNI y contratos de Documentos solo se abren con sesión: el enlace que se abre caduca en 1 hora, así que no sirve para compartirlos.'], // V140
   ['🏦', 'En Tesorería tienes arriba la barra del BBVA para sincronizar o subir el extracto, y en «Contabilizar el banco» la conciliación con la 572 mes a mes, los pagos sin factura y un Excel para la asesoría.'], // V137
@@ -2545,7 +2554,7 @@ const MainApp = () => {
   const { data: materialesData, refetch: refetchMateriales } = useRealtime('materiales'); // V88
   const { data: comprasMaterialData, refetch: refetchComprasMaterial } = useRealtime('compras_material'); // V88
   const { data: recuentosMaterialData, refetch: refetchRecuentosMaterial } = useRealtime('recuentos_material'); // V88
-  const { data: lotesData, refetch: refetchLotes } = useRealtime('lotes');
+  const { data: lotesData, loading: cargandoLotes, refetch: refetchLotes } = useRealtime('lotes'); // V143: loading para el enlace ?orden=
   const { data: proveedoresData, refetch: refetchProveedores } = useRealtime('proveedores');
   // V80 - Compras a particulares (Wallapop)
   const { data: comprasParticularesData, refetch: refetchComprasParticulares } = useRealtime('compras_particulares');
@@ -2574,7 +2583,7 @@ const MainApp = () => {
   // V18 - Múltiples contactos por cliente
   const { data: clienteContactosData, refetch: refetchClienteContactos } = useRealtime('cliente_contactos');
   // V22 - Variedades de productos
-  const { data: variedadesData, refetch: refetchVariedades } = useRealtime('variedades');
+  const { data: variedadesData, loading: cargandoVariedades, refetch: refetchVariedades } = useRealtime('variedades');
   // V74 - Mezclas de variedades (Micromezclum)
   const { data: mezclasData, refetch: refetchMezclas } = useRealtime('mezclas');
   // V23 - Ausencias de socios
@@ -2631,8 +2640,8 @@ const MainApp = () => {
   const { data: contactosDevData, refetch: refetchContactosDev } = useRealtime('contactos_desarrollo');
   const { data: interaccionesDevData, refetch: refetchInteraccionesDev } = useRealtime('interacciones_desarrollo');
   // V41 - Racks y ubicación de bandejas
-  const { data: racksConfigData, refetch: refetchRacksConfig } = useRealtime('racks_config');
-  const { data: loteBandejasData, refetch: refetchLoteBandejas } = useRealtime('lote_bandejas');
+  const { data: racksConfigData, loading: cargandoRacks, refetch: refetchRacksConfig } = useRealtime('racks_config');
+  const { data: loteBandejasData, loading: cargandoLoteBandejas, refetch: refetchLoteBandejas } = useRealtime('lote_bandejas');
 
   // Función para refrescar todo
   const refetchAll = () => {
@@ -8093,7 +8102,8 @@ const MainApp = () => {
 
   // ==================== MANEJO DE LOTES CON STOCK ====================
   const handleCambiarEstadoLote = async (lote, nuevoEstado) => {
-    await supabase.from('lotes').update({ estado: nuevoEstado }).eq('id', lote.id);
+    const { error } = await supabase.from('lotes').update({ estado: nuevoEstado }).eq('id', lote.id);
+    if (error) { alert('❌ No se pudo cambiar el estado del lote: ' + error.message); return; } // V143
     refetchLotes();
   };
 
@@ -8160,89 +8170,82 @@ const MainApp = () => {
     });
   };
 
+  // V143: suma lo cosechado al granel de su variedad. Lee el producto granel de la base de datos (no del estado,
+  // que puede ir con retraso) para no crearlo dos veces si se cosechan varios lotes de la misma variedad seguidos.
+  const sumarCosechaAGranel = async ({ loteId, variedadId, gramos, notas = '' }) => {
+    const variedad = (variedadesData || []).find(v => v.id === variedadId);
+    const g = Math.round(Number(gramos) || 0);
+    if (!variedad) return { ok: false, motivo: 'el lote no tiene variedad' };
+    if (g <= 0) return { ok: false, motivo: 'sin gramos' };
+    let { data: granel, error } = await supabase.from('productos').select('id, gramos_disponibles, stock')
+      .eq('variedad_id', variedadId).eq('estado_inventario', 'listo_sin_empaquetar').order('id').limit(1).maybeSingle();
+    if (error) return { ok: false, motivo: error.message };
+    if (!granel) {
+      const { data: nuevo, error: errNuevo } = await supabase.from('productos').insert({
+        nombre: `${String(variedad.nombre || '').trim()} (granel cosechado)`,
+        categoria: variedad.categoria || 'nutritivos',
+        variedad_id: variedadId,
+        formato_gramos: null,
+        estado_inventario: 'listo_sin_empaquetar',
+        unidad: 'g',
+        precio: variedad.precio_kg_referencia ? variedad.precio_kg_referencia / 1000 : 0.10,
+        coste: 0,
+        stock: 0,
+        gramos_disponibles: 0,
+        stock_minimo: 0,
+        dias_crecimiento: variedad.dias_crecimiento || 10,
+      }).select('id, gramos_disponibles, stock').single();
+      if (errNuevo) return { ok: false, motivo: errNuevo.message };
+      granel = nuevo;
+    }
+    const antes = Number(granel.gramos_disponibles) || 0;
+    const despues = antes + g;
+    const { error: errUpd } = await supabase.from('productos').update({ gramos_disponibles: despues, stock: despues }).eq('id', granel.id);
+    if (errUpd) return { ok: false, motivo: errUpd.message };
+    await registrarMovimientoStock({
+      producto_id: granel.id, variedad_id: variedadId, tipo: 'entrada_cosecha', cantidad: g, gramos: g,
+      lote_id: loteId, stock_anterior: antes, stock_nuevo: despues, notas,
+    });
+    return { ok: true, granelId: granel.id, antes, despues, gramos: g };
+  };
+
   const handleCosecharLote = async (lote) => {
     // Buscar variedad para saber cuántos gramos cosecha cada bandeja
     const variedad = (variedadesData || []).find(v => v.id === lote.variedad_id);
     const gramosPorBandeja = variedad?.gramos_por_bandeja || 100;
     const gramosTotales = (lote.bandejas || 0) * gramosPorBandeja;
-    
-    // Actualizar estado del lote
-    await supabase.from('lotes').update({ 
-      estado: 'cosechado', 
-      fecha_cosecha_real: new Date().toISOString().split('T')[0],
+
+    // Actualizar estado del lote (V143: comprobando el error; los huecos del rack los libera la base de datos)
+    const { error: errLote } = await supabase.from('lotes').update({
+      estado: 'cosechado',
+      fecha_cosecha_real: hoyLocalISO(),
       gramos_estimados: gramosTotales,
     }).eq('id', lote.id);
-    
+    if (errLote) { alert('❌ No se pudo marcar el lote como cosechado: ' + errLote.message); return; }
+    refetchLoteBandejas(); refetchLoteMovimientos();
+
     if (lote.variedad_id && variedad) {
-      // Buscar o crear producto "granel" de esta variedad
-      let granelProd = productos.find(p => 
-        p.variedad_id === lote.variedad_id && 
-        p.estado_inventario === 'listo_sin_empaquetar'
+      // V143: granel leído de la base de datos (sumarCosechaAGranel)
+      const r = await sumarCosechaAGranel({ loteId: lote.id, variedadId: lote.variedad_id, gramos: gramosTotales,
+        notas: `Cosecha de ${lote.bandejas} bandejas × ${gramosPorBandeja}g/bandeja` });
+      refetchProductos();
+      refetchLotes();
+      refetchMovimientosStock();
+      if (!r.ok) { alert(`⚠️ Lote cosechado, pero no se pudo sumar al granel (${r.motivo}). Súmalo a mano en Producción → Empaquetado.`); return; }
+      const gramosNuevos = r.despues;
+
+      // Sugerir empaquetado si hay formatos de esa variedad
+      const formatosEmpaquetados = productos.filter(p =>
+        p.variedad_id === lote.variedad_id &&
+        p.estado_inventario === 'empaquetado' &&
+        p.formato_gramos
       );
-      
-      if (!granelProd) {
-        // Crear producto granel automáticamente
-        const { data: nuevoProd, error } = await supabase.from('productos').insert({
-          nombre: `${variedad.nombre} (granel cosechado)`,
-          categoria: variedad.categoria || 'nutritivos',
-          variedad_id: lote.variedad_id,
-          formato_gramos: null,
-          estado_inventario: 'listo_sin_empaquetar',
-          unidad: 'g',
-          precio: variedad.precio_kg_referencia ? variedad.precio_kg_referencia / 1000 : 0.10,
-          coste: 0,
-          stock: 0,
-          gramos_disponibles: 0,
-          stock_minimo: 0,
-          dias_crecimiento: variedad.dias_crecimiento || 10,
-        }).select().single();
-        if (error) {
-          console.error('Error creando producto granel:', error);
-        } else {
-          granelProd = nuevoProd;
-        }
-      }
-      
-      if (granelProd) {
-        // Sumar gramos al granel
-        const gramosAnteriores = granelProd.gramos_disponibles || 0;
-        const gramosNuevos = gramosAnteriores + gramosTotales;
-        
-        await supabase.from('productos').update({ 
-          gramos_disponibles: gramosNuevos,
-          stock: gramosNuevos, // mantener stock sincronizado para los a granel
-        }).eq('id', granelProd.id);
-        
-        // Registrar movimiento
-        await registrarMovimientoStock({
-          producto_id: granelProd.id,
-          variedad_id: lote.variedad_id,
-          tipo: 'entrada_cosecha',
-          cantidad: gramosTotales,
-          gramos: gramosTotales,
-          lote_id: lote.id,
-          stock_anterior: gramosAnteriores,
-          stock_nuevo: gramosNuevos,
-          notas: `Cosecha de ${lote.bandejas} bandejas × ${gramosPorBandeja}g/bandeja`,
-        });
-        
-        refetchProductos();
-        refetchLotes();
-        refetchMovimientosStock();
-        
-        // Sugerir empaquetado si hay formatos de esa variedad
-        const formatosEmpaquetados = productos.filter(p => 
-          p.variedad_id === lote.variedad_id && 
-          p.estado_inventario === 'empaquetado' &&
-          p.formato_gramos
-        );
-        
-        const msg = formatosEmpaquetados.length > 0
-          ? `✅ Cosechados ${gramosTotales}g de ${variedad.nombre}\n\n📦 Total a granel: ${gramosNuevos}g\n\n💡 Ve a Producción → Empaquetado para convertir el granel en formatos empaquetados (${formatosEmpaquetados.length} formatos disponibles).`
-          : `✅ Cosechados ${gramosTotales}g de ${variedad.nombre}\n\n📦 Total a granel: ${gramosNuevos}g\n\n💡 Crea formatos empaquetados (15g, 30g, etc.) en Productos para poder empaquetar.`;
-        alert(msg);
-        return;
-      }
+
+      const msg = formatosEmpaquetados.length > 0
+        ? `✅ Cosechados ${gramosTotales}g de ${variedad.nombre}\n\n📦 Total a granel: ${gramosNuevos}g\n\n💡 Ve a Producción → Empaquetado para convertir el granel en formatos empaquetados (${formatosEmpaquetados.length} formatos disponibles).`
+        : `✅ Cosechados ${gramosTotales}g de ${variedad.nombre}\n\n📦 Total a granel: ${gramosNuevos}g\n\n💡 Crea formatos empaquetados (15g, 30g, etc.) en Productos para poder empaquetar.`;
+      alert(msg);
+      return;
     }
     
     // FALLBACK: lógica antigua si no hay variedad
@@ -8267,6 +8270,89 @@ const MainApp = () => {
     refetchLotes();
     refetchMovimientosStock();
     alert(`✅ Lote cosechado. Se añadieron ${lote.bandejas} unidades al stock de ${producto?.nombre || 'producto'}\n\n💡 Para distribución automática por gramos, asigna una variedad al lote.`);
+  };
+
+  // ==================== V143: ÓRDENES DE PRODUCCIÓN (Guzmán y Muse) ====================
+  // Producción → Órdenes: «sembrar 6 bandejas de rábano verde», «pasar a luz el 113», «cosechado el 113, 1.350 g»…
+  // planificarOrden() (src/ordenesProduccion.js) propone qué se apunta y en qué huecos; al confirmar, la RPC
+  // produccion_ejecutar lo apunta todo de una vez (todo o nada) y devuelve los lotes nuevos.
+  const contextoOrdenes = () => {
+    const hoy = hoyLocalISO();
+    return {
+      hoy,
+      racks: racksConfig, loteBandejas, lotes, variedades, productos, pedidos,
+      movimientos: loteMovimientos,
+      siembraHoy: (() => { try { return calcularSiembraHoy(hoy)?.lista || []; } catch (e) { return []; } })(),
+    };
+  };
+  const interpretarOrden = (texto) => {
+    const t = String(texto ?? '').trim();
+    setOrdenResultado('');
+    if (!t) { setOrdenPlan(null); return null; }
+    try {
+      const plan = planificarOrden(t, contextoOrdenes());
+      setOrdenPlan(plan);
+      return plan;
+    } catch (e) {
+      console.error('V143 planificarOrden', e);
+      setOrdenPlan({ texto: t, pasos: [], operaciones: [], consultas: [], avisos: [], preguntas: [], sugerencias: [], errores: [e.message], puedeConfirmar: false, resumen: `❌ No he podido interpretar la orden: ${e.message}` });
+      return null;
+    }
+  };
+  // Abre Producción → Órdenes con una orden ya escrita e interpretada (botones «Pasar a luz», sugerencias…)
+  const irAOrden = (texto) => {
+    setActiveSection('produccion');
+    setProduccionTab('ordenes');
+    setOrdenTexto(texto);
+    interpretarOrden(texto);
+  };
+  const confirmarOrden = async () => {
+    if (esLector) return; // V141: la cuenta de solo lectura no apunta nada
+    const plan = ordenPlan;
+    if (!plan?.puedeConfirmar || ordenGuardando) return;
+    setOrdenGuardando(true);
+    try {
+      let respuesta = { ok: true, resultados: [] };
+      if (plan.operaciones.length) {
+        const { data, error } = await supabase.rpc('produccion_ejecutar', { p_orden: { texto: plan.texto, origen: 'ordenes', operaciones: plan.operaciones } });
+        if (error) {
+          if (error.code === 'PGRST202' || error.code === '42883') alert('⚠️ Falta ejecutar el SQL V143 (ROOTFLOW-SQL-V143-ORDENES-PRODUCCION.sql) en Supabase. No se ha apuntado nada.');
+          else if (error.code === '23505') {
+            alert(`❌ ${error.message}.\n\nAlguien acaba de ocupar ese hueco. No se ha apuntado nada: vuelve a pulsar «Interpretar».`);
+            setOrdenPlan({ ...plan, puedeConfirmar: false });
+            refetchLoteBandejas(); refetchLotes();
+          } else alert('❌ No se ha apuntado nada: ' + error.message);
+          return;
+        }
+        respuesta = data || respuesta;
+      }
+      const avisos = [];
+      // Lo cosechado pasa al granel de su variedad (lo pesado o, si no se pesó, lo estimado)
+      for (const op of plan.operaciones) {
+        if (op.tipo !== 'cosechar') continue;
+        const lote = lotes.find(l => Number(l.id) === Number(op.lote_id));
+        const r = await sumarCosechaAGranel({ loteId: op.lote_id, variedadId: lote?.variedad_id, gramos: op.gramos ?? op.gramos_estimados,
+          notas: `Cosecha ${refLote(lote) || `L-${op.lote_id}`} (${op.gramos != null ? 'pesada' : 'estimada'}) · Producción → Órdenes` });
+        if (!r.ok) avisos.push(`⚠️ ${refLote(lote) || `L-${op.lote_id}`}: cosechado, pero no se sumó al granel (${r.motivo}).`);
+      }
+      if (plan.ambiente) {
+        const fila = { fecha: new Date().toISOString(), notas: 'Producción → Órdenes' };
+        ['temperatura', 'humedad', 'co2'].forEach(k => { if (plan.ambiente[k] !== null && plan.ambiente[k] !== undefined) fila[k] = plan.ambiente[k]; });
+        const { error } = await supabase.from('condiciones_ambientales').insert(fila);
+        if (error) avisos.push('⚠️ No se guardó el ambiente: ' + error.message);
+      }
+      const ahora = new Date().toLocaleString('es-ES', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }).replace(',', '');
+      let texto = textoResultado(plan, respuesta, contextoOrdenes(), { ahora });
+      if (avisos.length) texto += `\n\n${avisos.join('\n')}`;
+      setOrdenResultado(texto);
+      setOrdenPlan({ ...plan, puedeConfirmar: false, apuntado: true });
+      refetchLotes(); refetchLoteBandejas(); refetchLoteMovimientos(); refetchMermas(); refetchProductos(); refetchMovimientosStock();
+      if (plan.ambiente) refetchCondiciones();
+    } catch (e) {
+      alert('❌ Error al apuntar la orden: ' + e.message);
+    } finally {
+      setOrdenGuardando(false);
+    }
   };
 
   // ==================== EMPAQUETAR (granel → empaquetado) ====================
@@ -11127,16 +11213,18 @@ ${pedidoLinea ? `^FO260,258
       notas: '',
       activo: true,
       orden: racksConfig.length + 1,
+      bandejas_por_hueco: 1, // V143: bandejas apiladas en cada hueco (germinación con peso)
     });
 
     const colores = ['#22C55E', '#3B82F6', '#F97316', '#8B5CF6', '#EC4899', '#14B8A6', '#EF4444', '#EAB308'];
-    const totalBandejas = (form.num_baldas || 0) * (form.bandejas_por_balda || 0);
+    const porHueco = Math.max(1, parseInt(form.bandejas_por_hueco, 10) || 1); // V143
+    const totalBandejas = (form.num_baldas || 0) * (form.bandejas_por_balda || 0) * porHueco;
 
     return (
       <div className="space-y-4 max-h-[75vh] overflow-y-auto pr-1">
         <div className="grid grid-cols-2 gap-3">
-          <Input label="Código *" value={form.codigo} onChange={e => setForm({...form, codigo: e.target.value.toUpperCase()})} placeholder="A, B, C1..." />
-          <Input label="Nombre" value={form.nombre} onChange={e => setForm({...form, nombre: e.target.value})} placeholder="Rack A - Germinación" />
+          <Input label="Código *" value={form.codigo || ''} onChange={e => setForm({...form, codigo: e.target.value.toUpperCase()})} placeholder="A, B, C1..." />
+          <Input label="Nombre" value={form.nombre || ''} onChange={e => setForm({...form, nombre: e.target.value})} placeholder="Rack A - Germinación" />
         </div>
 
         {/* V44/V45: Tipo de rack según fase productiva */}
@@ -11163,8 +11251,15 @@ ${pedidoLinea ? `^FO260,258
           </div>
         </div>
 
+        {/* V143: bandejas apiladas por hueco (en germinación se apilan unas encima de otras con peso) */}
+        <div>
+          <label className="block text-sm font-semibold text-neutral-700 mb-1.5">Bandejas por hueco (apiladas)</label>
+          <input type="number" min="1" max="50" value={form.bandejas_por_hueco ?? 1} onChange={e => setForm({...form, bandejas_por_hueco: Math.min(50, Math.max(1, parseInt(e.target.value) || 1))})} className="w-full px-4 py-2.5 rounded-xl border border-neutral-300" />
+          <p className="text-xs text-neutral-500 mt-1">1 = una bandeja en cada hueco. Si en germinación apiláis varias bandejas en el mismo sitio, pon cuántas caben: el ERP colocará un lote de 10 bandejas en 2 huecos si caben 5 por hueco.</p>
+        </div>
+
         <div className="bg-green-50 border border-green-200 rounded-xl p-3 text-center">
-          <p className="text-sm text-green-700">Este rack tendrá <strong className="text-2xl text-green-800">{totalBandejas}</strong> bandejas en total</p>
+          <p className="text-sm text-green-700">Este rack tendrá <strong className="text-2xl text-green-800">{totalBandejas}</strong> bandejas en total{porHueco > 1 ? ` (${(form.num_baldas || 0) * (form.bandejas_por_balda || 0)} huecos × ${porHueco})` : ''}</p>
         </div>
 
         <Select 
@@ -11241,7 +11336,7 @@ ${pedidoLinea ? `^FO260,258
 
         <div>
           <label className="block text-sm font-semibold text-neutral-700 mb-1.5">Notas</label>
-          <textarea value={form.notas} onChange={e => setForm({...form, notas: e.target.value})} className="w-full px-4 py-2.5 rounded-xl border border-neutral-300" rows={2} placeholder="Ubicación física, condiciones, etc." />
+          <textarea value={form.notas || ''} onChange={e => setForm({...form, notas: e.target.value})} className="w-full px-4 py-2.5 rounded-xl border border-neutral-300" rows={2} placeholder="Ubicación física, condiciones, etc." />
         </div>
 
         <div className="flex justify-end gap-3 pt-4 border-t">
@@ -11447,7 +11542,7 @@ ${pedidoLinea ? `^FO260,258
     const initialForm = { 
       variedad_id: lote?.variedad_id || (variedades.length > 0 ? variedades[0].id : null),
       producto_id: lote?.producto_id || null,
-      fecha_siembra: lote?.fecha_siembra || new Date().toISOString().split('T')[0], 
+      fecha_siembra: lote?.fecha_siembra || hoyLocalISO(), // V143: fecha de Madrid
       fecha_cosecha_prevista: lote?.fecha_cosecha_prevista || '', 
       bandejas: lote?.bandejas || 1,
       gramos_objetivo: 0, // gramos que necesitas (input para cálculo inverso)
@@ -11482,9 +11577,8 @@ ${pedidoLinea ? `^FO260,258
     // Auto-calcular fecha de cosecha cuando cambia variedad o siembra
     useEffect(() => {
       if (form.variedad_id && form.fecha_siembra && variedadSel) {
-        const fecha = new Date(form.fecha_siembra); 
-        fecha.setDate(fecha.getDate() + diasCiclo); 
-        setForm(f => ({...f, fecha_cosecha_prevista: fecha.toISOString().split('T')[0]})); 
+        // V143: en fechas AAAA-MM-DD (con toISOString se iba un día en el cambio de hora)
+        setForm(f => ({...f, fecha_cosecha_prevista: sumarDias(String(form.fecha_siembra).slice(0, 10), diasCiclo)})); 
       }
     }, [form.variedad_id, form.fecha_siembra]);
 
@@ -11631,6 +11725,15 @@ ${pedidoLinea ? `^FO260,258
               {ubicaciones.length > 0 && <Badge className="bg-green-100 text-green-700">{ubicaciones.length} bandeja{ubicaciones.length !== 1 ? 's' : ''}</Badge>}
             </div>
             <div className="flex gap-1 p-1 bg-white rounded-lg border">
+              {/* V143: el ERP elige los huecos (racks de germinación si está sembrado, de luz si está creciendo) */}
+              <button type="button" onClick={() => {
+                const fase = form.estado === 'creciendo' ? 'crecimiento' : 'germinacion';
+                const p = proponerHuecos({ racks: racksConfig, loteBandejas, bandejas: form.bandejas || 0, fase, ignorarLotes: lote?.id ? [lote.id] : [] });
+                if (!p.huecos.length) { alert(p.avisos.join('\n') || '⚠️ No hay huecos libres.'); return; }
+                setUbicaciones(p.huecos.map(h => ({ rack_id: h.rack_id, rack_codigo: h.rack_codigo, balda: h.balda, posicion: h.posicion, codigo_ubicacion: h.codigo })));
+                setModoUbicacion('visual');
+                if (p.avisos.length) alert(p.avisos.join('\n'));
+              }} className="px-2.5 py-1 rounded text-xs font-medium text-orange-700 hover:bg-orange-50" title="Elegir los huecos libres automáticamente">✨ Automático</button>
               <button type="button" onClick={() => setModoUbicacion('visual')} className={`px-2.5 py-1 rounded text-xs font-medium ${modoUbicacion === 'visual' ? 'bg-green-500 text-white' : 'text-neutral-600'}`}>🗺️ Visual</button>
               <button type="button" onClick={() => setModoUbicacion('rapido')} className={`px-2.5 py-1 rounded text-xs font-medium ${modoUbicacion === 'rapido' ? 'bg-green-500 text-white' : 'text-neutral-600'}`}>⌨️ Rápido</button>
               <button type="button" onClick={() => setModoUbicacion('ninguno')} className={`px-2.5 py-1 rounded text-xs font-medium ${modoUbicacion === 'ninguno' ? 'bg-neutral-400 text-white' : 'text-neutral-600'}`}>Sin ubicar</button>
@@ -11666,6 +11769,9 @@ ${pedidoLinea ? `^FO260,258
 
           {modoUbicacion === 'ninguno' && (
             <p className="text-sm text-neutral-500 italic">El lote se guardará sin ubicación física asignada. Podrás asignarla luego editándolo.</p>
+          )}
+          {['cosechado', 'descartado'].includes(form.estado) && (
+            <p className="text-sm text-amber-700 mt-2">⚠️ Un lote {form.estado} no ocupa huecos: al guardar quedan libres.</p>
           )}
         </div>
 
@@ -11835,7 +11941,7 @@ ${pedidoLinea ? `^FO260,258
 
   // ==================== MERMA FORM ====================
   const MermaForm = ({ merma, onSave, onCancel }) => {
-    const initialForm = merma || { lote_id: lotes.length > 0 ? lotes[0].id : '', cantidad: 1, motivo: 'plagas', fecha: new Date().toISOString().split('T')[0], notas: '' };
+    const initialForm = merma || { lote_id: lotes.length > 0 ? lotes[0].id : '', cantidad: 1, motivo: 'plagas', fecha: hoyLocalISO(), notas: '' }; // V143: fecha de Madrid
     const [form, setForm, clearFormStorage] = useFormPersistence(`merma_${merma?.id || 'new'}`, initialForm, !merma);
     const handleSaveWithClear = (formData) => { clearFormStorage(); onSave(formData); };
     const handleCancelWithClear = () => { clearFormStorage(); onCancel(); };
@@ -14351,24 +14457,29 @@ ${pedidoLinea ? `^FO260,258
           
           // Clasificar lotes por fase
           const lotesActivos = lotes.filter(l => ['sembrado','creciendo'].includes(l.estado));
-          const enGerm = lotesActivos.filter(l => (l.fase || '') === 'germinacion' || (!l.fase && l.estado === 'sembrado'));
-          const enCrec = lotesActivos.filter(l => l.fase === 'crecimiento' || (!l.fase && l.estado === 'creciendo'));
+          // V143: la fase sale del estado (con la fase antigua «siembra» no contaba ninguno)
+          const enGerm = lotesActivos.filter(l => faseDeLote(l) === 'germinacion');
+          const enCrec = lotesActivos.filter(l => faseDeLote(l) === 'crecimiento');
           const stockEmpaq = productos.filter(p => p.estado_inventario === 'empaquetado' && (p.stock||0)>0).reduce((s,p) => s+(p.stock||0), 0);
           const granelKg = (productos.filter(p => p.estado_inventario === 'listo_sin_empaquetar').reduce((s,p) => s + (p.gramos_disponibles||p.stock||0), 0) / 1000).toFixed(1);
           
           // Capacidad y ocupación
           const racksGerm = racksConfig.filter(r => r.activo !== false && (r.tipo === 'germinacion' || r.tipo === 'mixto'));
           const racksCrec = racksConfig.filter(r => r.activo !== false && (r.tipo === 'crecimiento' || r.tipo === 'mixto'));
-          const capGerm = racksGerm.reduce((s,r) => s + (r.num_baldas * r.bandejas_por_balda), 0);
-          const capCrec = racksCrec.reduce((s,r) => s + (r.num_baldas * r.bandejas_por_balda), 0);
-          const bandejasGermAct = loteBandejas.filter(lb => enGerm.some(l => l.id === lb.lote_id)).length;
-          const bandejasCrecAct = loteBandejas.filter(lb => enCrec.some(l => l.id === lb.lote_id)).length;
+          // V143: huecos ocupados de verdad en los racks de cada tipo
+          const ocupRacksDash = ocupacionRacks(racksConfig, loteBandejas);
+          const ocupTipo = rs => { const ids = new Set(rs.map(r => r.id)); return ocupRacksDash.filter(o => ids.has(o.rack.id)).reduce((acc, o) => ({ total: acc.total + o.total, ocupados: acc.ocupados + o.ocupados }), { total: 0, ocupados: 0 }); };
+          const ocGerm = ocupTipo(racksGerm), ocCrec = ocupTipo(racksCrec);
+          const capGerm = ocGerm.total;
+          const capCrec = ocCrec.total;
+          const bandejasGermAct = ocGerm.ocupados;
+          const bandejasCrecAct = ocCrec.ocupados;
           
           // Cosechas próximas (hoy a 5 días)
           const cosechasPorDia = [];
           for (let d = 0; d <= 5; d++) {
             const fecha = new Date(hoyD); fecha.setDate(fecha.getDate() + d);
-            const fStr = fecha.toISOString().slice(0,10);
+            const fStr = fechaLocalISO(fecha); // V143
             const lotesEseDia = enCrec.filter(l => l.fecha_cosecha_prevista?.slice(0,10) === fStr);
             cosechasPorDia.push({
               d, fecha,
@@ -14383,11 +14494,9 @@ ${pedidoLinea ? `^FO260,258
           // Listos para trasladar
           const listosTraslado = enGerm.filter(l => {
             if (!l.fecha_germinacion_inicio && !l.fecha_siembra) return false;
-            const inicio = new Date(l.fecha_germinacion_inicio || l.fecha_siembra);
             const variedad = variedades.find(v => v.id === l.variedad_id);
-            const diasGerm = l.dias_germinacion || variedad?.dias_germinacion || 3;
-            const objetivo = new Date(inicio); objetivo.setDate(objetivo.getDate() + diasGerm);
-            return objetivo <= hoyD;
+            // V143: los días de la variedad mandan y se cuenta en fechas de Madrid
+            return sumarDias(String(l.fecha_germinacion_inicio || l.fecha_siembra).slice(0, 10), diasGerminacionLote(l, variedad)) <= fechaLocalISO(hoyD);
           });
           
           // Producto en nevera caducando pronto (≥4 días desde empaquetado)
@@ -19446,7 +19555,35 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
   };
 
   // Estado para pestaña de producción
-  const [produccionTab, setProduccionTab] = useState('lotes');
+  const [produccionTab, setProduccionTab] = useState('ordenes'); // V143: «Órdenes» primero (Guzmán y Muse)
+  // V143: órdenes de producción (Producción → Órdenes)
+  const [ordenTexto, setOrdenTexto] = useState('');
+  const [ordenPlan, setOrdenPlan] = useState(null);           // lo que propone planificarOrden()
+  const [ordenResultado, setOrdenResultado] = useState('');   // texto final tras apuntar (para Muse/WhatsApp)
+  const [ordenGuardando, setOrdenGuardando] = useState(false);
+  const [ordenDesdeURL, setOrdenDesdeURL] = useState(null);   // ?orden=… pendiente de interpretar cuando carguen los datos
+  const [ordenCopiado, setOrdenCopiado] = useState(false);
+  const [ordenDictando, setOrdenDictando] = useState(false);
+  // V143: enlace directo …/?orden=texto (lo usa Muse): abre Producción → Órdenes con el texto interpretado. Nunca apunta solo.
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const t = params.get('orden');
+      if (!t) return;
+      params.delete('orden');
+      const resto = params.toString();
+      window.history.replaceState({}, '', window.location.pathname + (resto ? `?${resto}` : '') + window.location.hash);
+      setActiveSection('produccion');
+      setProduccionTab('ordenes');
+      setOrdenTexto(t.slice(0, 2000));
+      setOrdenDesdeURL(t.slice(0, 2000));
+    } catch (e) { console.warn('V143: orden en la URL', e); }
+  }, []);
+  useEffect(() => {
+    if (!ordenDesdeURL || cargandoLotes || cargandoRacks || cargandoVariedades || cargandoLoteBandejas) return;
+    interpretarOrden(ordenDesdeURL);
+    setOrdenDesdeURL(null);
+  }, [ordenDesdeURL, cargandoLotes, cargandoRacks, cargandoVariedades, cargandoLoteBandejas]);
   // V134: al abrir Producción → Empaquetado se precarga la ZPL de las etiquetas que se listan (pendientes y 5 últimas
   // impresas), para que «copiar» vaya al instante (el portapapeles del iPhone no espera a una descarga)
   const idsEtiquetasVisibles = activeSection === 'produccion' && produccionTab === 'empaquetado'
@@ -20457,6 +20594,226 @@ ${logoRootflow}^FS
     );
   };
 
+  // ==================== V143: PRODUCCIÓN → ÓRDENES ====================
+  // Guzmán (o Muse por él) escribe lo que ha hecho; el ERP propone dónde va cada bandeja y lo apunta al confirmar.
+  // Ids fijos para Muse: rf-orden-texto, rf-orden-interpretar, rf-orden-confirmar, rf-orden-respuesta, rf-orden-copiar.
+  const dictarOrden = () => {
+    const SR = typeof window !== 'undefined' && (window.SpeechRecognition || window.webkitSpeechRecognition);
+    if (!SR) { alert('🎤 Este navegador no deja dictar aquí. Usa el micrófono del teclado del móvil.'); return; }
+    try {
+      const rec = new SR();
+      rec.lang = 'es-ES'; rec.interimResults = false; rec.maxAlternatives = 1;
+      rec.onresult = ev => {
+        const dicho = Array.from(ev.results).map(r => r[0]?.transcript || '').join(' ').trim();
+        if (!dicho) return;
+        const nuevo = ordenTexto.trim() ? `${ordenTexto.trim()}\n${dicho}` : dicho;
+        setOrdenTexto(nuevo);
+        interpretarOrden(nuevo);
+      };
+      rec.onerror = ev => { setOrdenDictando(false); if (!['no-speech', 'aborted'].includes(ev.error)) alert('🎤 No se ha podido dictar: ' + ev.error); };
+      rec.onend = () => setOrdenDictando(false);
+      setOrdenDictando(true);
+      rec.start();
+    } catch (e) { setOrdenDictando(false); alert('🎤 ' + e.message); }
+  };
+  const copiarRespuestaOrden = async (texto) => {
+    try { await navigator.clipboard.writeText(texto); setOrdenCopiado(true); setTimeout(() => setOrdenCopiado(false), 1500); }
+    catch (e) { window.prompt('Copia el texto:', texto); }
+  };
+
+  const renderOrdenesProduccion = () => {
+    const ctx = contextoOrdenes();
+    const agenda = agendaProduccion(ctx);
+    const plan = ordenPlan;
+    const marcas = plan && !ordenResultado ? huecosDelPlan(plan) : { destino: new Set(), origen: new Set() };
+    const lotesPorId = new globalThis.Map(lotes.map(l => [Number(l.id), l]));
+    const racksOrd = racksEnOrden(racksConfig);
+    const ocupacion = ocupacionRacks(racksConfig, loteBandejas);
+    const variedadDe = l => variedades.find(v => v.id === l?.variedad_id);
+    const nombreQuien = id => { const u = userProfiles.find(p => p.id === id); return u ? String(u.nombre || u.email || '').split(/[\s@]/)[0] : ''; };
+    const movsHoy = loteMovimientos
+      .filter(m => { const f = m.fecha || m.created_at; return f && fechaLocalISO(new Date(f)) === ctx.hoy; })
+      .sort((a, b) => String(b.fecha || b.created_at).localeCompare(String(a.fecha || a.created_at)));
+    const lanzar = t => { setOrdenTexto(t); interpretarOrden(t); };
+    const textoRespuesta = ordenResultado || plan?.resumen || '';
+    const ejemplos = ['qué toca hoy', 'sembrar 6 bandejas de rábano verde y 4 de mostaza', 'pasar a luz todo lo que toca', 'cosechado el 113, 1.350 gramos', 'merma 2 bandejas del 114 por hongos', 'dónde está la albahaca', 'huecos libres', 'ayuda'];
+    const tituloRespuesta = ordenResultado ? '✅ Apuntado en el ERP'
+      : plan?.puedeConfirmar ? '📝 Revisa y confirma'
+      : (plan?.errores?.length || plan?.preguntas?.length) ? '⛔ Falta aclarar algo'
+      : '💬 Respuesta';
+    return (
+      <div className="space-y-5">
+        <Card className="p-5" data-rf-abierto>
+          <h3 className="text-lg font-bold text-neutral-900 flex items-center gap-2">🎙️ Órdenes de producción</h3>
+          <p className="text-sm text-neutral-600 mt-1 mb-3">Escribe o dicta lo que has hecho o lo que quieres hacer. Te digo en qué rack, balda y hueco va cada bandeja; no se apunta nada hasta que confirmas.</p>
+          <textarea
+            id="rf-orden-texto"
+            value={ordenTexto}
+            onChange={e => setOrdenTexto(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); interpretarOrden(ordenTexto); } }}
+            rows={3}
+            placeholder="Ej.: sembrar 6 bandejas de rábano verde y 4 de mostaza · pasar a luz el 113 · cosechado el 114, 1.350 g"
+            className="w-full px-4 py-3 rounded-xl border border-neutral-300 focus:ring-2 focus:ring-orange-500 outline-none text-base"
+          />
+          <div className="flex flex-wrap items-center gap-2 mt-2">
+            <Button id="rf-orden-interpretar" onClick={() => interpretarOrden(ordenTexto)}><Sparkles size={16} />Interpretar</Button>
+            <Button variant="secondary" onClick={dictarOrden} disabled={ordenDictando} title="Dictar con el micrófono">
+              <Mic size={16} className={ordenDictando ? 'text-red-500 animate-pulse' : ''} />{ordenDictando ? 'Escuchando…' : 'Dictar'}
+            </Button>
+            {(ordenTexto || plan) && <Button variant="ghost" onClick={() => { setOrdenTexto(''); setOrdenPlan(null); setOrdenResultado(''); }}>Limpiar</Button>}
+            {/* V143: guía para Guzmán y Muse (se genera con scripts/generar-guia-muse.cjs desde docs/GUIA-MUSE-PRODUCCION.md) */}
+            <a href="/guia-muse-produccion.pdf" target="_blank" rel="noopener noreferrer" className="ml-auto text-sm font-medium text-emerald-700 hover:underline">📄 Guía para Muse (PDF)</a>
+          </div>
+          <div className="flex flex-wrap gap-1.5 mt-3">
+            {ejemplos.map(e => (
+              <button key={e} type="button" onClick={() => lanzar(e)} className="text-xs px-2.5 py-1 rounded-full bg-orange-50 text-orange-700 border border-orange-200 hover:bg-orange-100">{e}</button>
+            ))}
+          </div>
+        </Card>
+
+        {textoRespuesta && (
+          <Card className={`p-5 ${ordenResultado ? 'border-green-300 bg-green-50/40' : plan?.puedeConfirmar ? 'border-orange-300' : 'border-amber-300'}`} data-rf-abierto>
+            <div className="flex items-center justify-between gap-2 mb-3 flex-wrap">
+              <h3 className="text-lg font-bold text-neutral-900">{tituloRespuesta}</h3>
+              <Button id="rf-orden-copiar" size="sm" variant="secondary" onClick={() => copiarRespuestaOrden(textoRespuesta)}>
+                {ordenCopiado ? <><Check size={14} />Copiado</> : <><Copy size={14} />Copiar</>}
+              </Button>
+            </div>
+            <pre id="rf-orden-respuesta" className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-neutral-800 bg-white rounded-xl border border-neutral-200 p-4">{textoRespuesta}</pre>
+            {!ordenResultado && plan?.puedeConfirmar && !esLector && (
+              <div className="flex flex-wrap gap-2 mt-3">
+                <Button id="rf-orden-confirmar" variant="success" size="lg" onClick={confirmarOrden} disabled={ordenGuardando}>
+                  {ordenGuardando ? <><RefreshCw size={18} className="animate-spin" />Apuntando…</> : <><Check size={18} />Confirmar y apuntar</>}
+                </Button>
+              </div>
+            )}
+            {!ordenResultado && plan?.operaciones?.length > 0 && esLector && (
+              <p className="text-sm text-amber-700 mt-3">🔒 Cuenta de solo lectura: puedes consultar, pero no apuntar.</p>
+            )}
+            {!ordenResultado && plan?.sugerencias?.length > 0 && (
+              <div className="flex flex-wrap gap-2 mt-3">
+                {plan.sugerencias.map(s => <Button key={s.orden} size="sm" variant="secondary" onClick={() => lanzar(s.orden)}>{s.etiqueta}</Button>)}
+              </div>
+            )}
+          </Card>
+        )}
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <Card className="p-5" data-rf-abierto>
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <h3 className="font-bold text-neutral-900">📋 Hoy toca · {fechaConDia(ctx.hoy)}</h3>
+              <button type="button" onClick={() => lanzar('qué toca hoy')} className="text-xs text-orange-600 hover:underline">Ver como respuesta</button>
+            </div>
+            <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-neutral-700">{textoAgenda(agenda, ctx)}</pre>
+            {agenda.sugerencias.length > 0 && (
+              <div className="flex flex-wrap gap-2 mt-3">
+                {agenda.sugerencias.map(s => <Button key={s.orden} size="sm" variant="secondary" onClick={() => lanzar(s.orden)}>{s.etiqueta}</Button>)}
+              </div>
+            )}
+          </Card>
+          <Card className="p-5">
+            <h3 className="font-bold text-neutral-900 mb-2">🕘 Movimientos de hoy ({movsHoy.length})</h3>
+            {movsHoy.length === 0 ? (
+              <p className="text-sm text-neutral-400 text-center py-6">Hoy todavía no se ha movido ninguna bandeja.</p>
+            ) : (
+              <div className="space-y-1.5 max-h-80 overflow-y-auto" data-rf-no>
+                {movsHoy.map(m => {
+                  const l = lotesPorId.get(Number(m.lote_id));
+                  const v = variedadDe(l);
+                  const huecos = (m.ubicaciones_destino && m.ubicaciones_destino.length ? m.ubicaciones_destino : m.ubicaciones_origen) || [];
+                  const hora = new Date(m.fecha || m.created_at).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+                  return (
+                    <div key={m.id} className="text-sm p-2 rounded-lg bg-neutral-50 border border-neutral-100">
+                      <p><span className="font-mono text-xs text-neutral-500 mr-1">{hora}</span><b>{NOMBRE_MOVIMIENTO[m.tipo] || m.tipo}</b> · {l ? refLote(l) : `L-${m.lote_id}`} {v ? String(v.nombre).trim() : ''}</p>
+                      <p className="text-xs text-neutral-500">
+                        {huecos.length ? `${m.ubicaciones_destino?.length ? '→' : '↩'} ${huecos.length > 4 ? `${huecos.slice(0, 3).join(', ')} … (${huecos.length})` : huecos.join(', ')}` : ''}
+                        {m.gramos ? ` · ${gramosTexto(m.gramos)}` : ''}
+                        {['merma', 'descarte'].includes(m.tipo) && m.bandejas_afectadas ? ` · ${m.bandejas_afectadas} bandejas` : ''}
+                        {nombreQuien(m.usuario_id) ? ` · ${nombreQuien(m.usuario_id)}` : ''}
+                        {m.origen ? ` · ${m.origen}` : ''}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </Card>
+        </div>
+
+        <Card className="p-5" data-rf-abierto>
+          <div className="flex items-center justify-between gap-2 mb-1 flex-wrap">
+            <h3 className="font-bold text-neutral-900">🗄️ Racks</h3>
+            <div className="flex flex-wrap items-center gap-3 text-xs text-neutral-600">
+              <span className="flex items-center gap-1"><span className="inline-block w-3 h-3 rounded bg-amber-400"></span>Germinación</span>
+              <span className="flex items-center gap-1"><span className="inline-block w-3 h-3 rounded bg-green-500"></span>Luz</span>
+              <span className="flex items-center gap-1"><span className="inline-block w-3 h-3 rounded bg-neutral-200"></span>Libre</span>
+              {marcas.destino.size > 0 && <span className="flex items-center gap-1"><span className="inline-block w-3 h-3 rounded ring-2 ring-emerald-600"></span>Va aquí</span>}
+              {marcas.origen.size > 0 && <span className="flex items-center gap-1"><span className="inline-block w-3 h-3 rounded outline outline-2 outline-dashed outline-neutral-500"></span>Sale de aquí</span>}
+            </div>
+          </div>
+          <p className="text-xs text-neutral-600 mb-3">⬇️ Balda 1 = la de abajo · huecos de izquierda a derecha</p>
+          {racksOrd.length === 0 ? (
+            <p className="text-sm text-amber-700">⚠️ No hay racks configurados: créalos en Producción → Racks.</p>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4" data-rf-no>
+              {racksOrd.map(rack => {
+                const filas = celdasRack(rack, loteBandejas, lotesPorId);
+                const oc = ocupacion.find(o => o.rack.id === rack.id);
+                const porHueco = capacidadHueco(rack);
+                return (
+                  <div key={rack.id} className="rounded-xl border border-neutral-200 p-3">
+                    <div className="flex items-start justify-between gap-2 mb-2">
+                      <div className="min-w-0">
+                        <p className="font-bold text-neutral-900">Rack {rack.codigo}{rack.nombre ? <span className="font-normal text-xs text-neutral-500"> · {rack.nombre}</span> : null}</p>
+                        <p className="text-[11px] text-neutral-500">{TIPOS_RACK[rack.tipo || 'crecimiento']?.emoji} {TIPOS_RACK[rack.tipo || 'crecimiento']?.label || rack.tipo}{porHueco > 1 ? ` · ${porHueco} bandejas por hueco` : ''}</p>
+                      </div>
+                      <span className={`text-xs font-semibold px-2 py-0.5 rounded-full ${oc?.libres ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-700'}`}>{oc?.libres ?? 0}/{oc?.total ?? 0} libres</span>
+                    </div>
+                    <div className="space-y-1">
+                      {filas.map(f => (
+                        <div key={f.balda} className="flex items-center gap-1">
+                          <span className="w-4 text-[10px] text-neutral-400 text-right flex-shrink-0">{f.balda}</span>
+                          <div className="grid gap-1 flex-1" style={{ gridTemplateColumns: `repeat(${Math.max(1, f.celdas.length)}, minmax(0, 1fr))` }}>
+                            {f.celdas.map(c => {
+                              const clave = `${rack.id}-${c.balda}-${c.posicion}`;
+                              const destino = marcas.destino.has(clave);
+                              const origen = marcas.origen.has(clave);
+                              const l = c.lote;
+                              const fase = l ? faseDeLote(l) : null;
+                              const v = variedadDe(l);
+                              const fondo = !c.lote_id ? (destino ? 'bg-emerald-100 text-emerald-800' : 'bg-neutral-100 text-neutral-400')
+                                : fase === 'crecimiento' ? 'bg-green-500 text-white' : fase === 'germinacion' ? 'bg-amber-400 text-amber-950' : 'bg-neutral-400 text-white';
+                              const titulo = l
+                                ? `${c.codigo} · ${refLote(l)} · ${v ? String(v.nombre).trim() : 'sin variedad'} · ${FASES_LOTE[fase]?.label || fase} · ${l.bandejas || 0} bandejas · siembra ${formatDate(l.fecha_siembra)}${l.fecha_cosecha_prevista ? ` · cosecha ${formatDate(l.fecha_cosecha_prevista)}` : ''}`
+                                : c.lote_id ? `${c.codigo} · L-${c.lote_id}` : `${c.codigo} · libre`;
+                              return (
+                                <button
+                                  key={c.codigo}
+                                  type="button"
+                                  title={titulo}
+                                  onClick={() => { if (c.lote_id) lanzar(`lote ${c.lote_id}`); }}
+                                  className={`h-10 rounded-md text-[10px] font-bold leading-tight px-0.5 overflow-hidden ${fondo} ${destino ? 'ring-2 ring-emerald-600 ring-offset-1' : ''} ${origen ? 'outline outline-2 outline-dashed outline-neutral-600' : ''} ${c.lote_id ? 'cursor-pointer hover:opacity-80' : 'cursor-default'}`}
+                                >
+                                  {c.lote_id ? (
+                                    <span className="block truncate">{l ? refLote(l) : `L-${c.lote_id}`}<br /><span className="font-normal">{v ? String(v.nombre).trim().slice(0, 7) : ''}</span></span>
+                                  ) : destino ? '＋' : c.posicion}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+      </div>
+    );
+  };
+
   const renderProduccion = () => {
     // Aplicar filtros de columna
     const lotesFiltrados = aplicarFiltros(lotes, filtrosLotes, {
@@ -20884,6 +21241,19 @@ ${logoRootflow}^FS
 
         {/* Pestañas */}
         <div className="flex gap-2 flex-wrap">
+          {/* V143: Órdenes (texto o voz → racks, baldas y huecos) */}
+          <button 
+            onClick={() => setProduccionTab('ordenes')} 
+            className={`px-4 py-2 rounded-xl font-semibold transition-colors flex items-center gap-2 ${produccionTab === 'ordenes' ? 'bg-orange-500 text-white' : darkMode ? 'bg-neutral-800 text-neutral-300' : 'bg-white text-neutral-600 hover:bg-neutral-100'}`}
+            title="Escribe o dicta lo que has hecho: te digo dónde va cada bandeja y lo apunto"
+          >
+            <Mic size={18} />Órdenes
+            {(() => {
+              let n = 0;
+              try { const ag = agendaProduccion(contextoOrdenes()); n = (ag.luz?.length || 0) + (ag.cosechar?.length || 0); } catch (e) { n = 0; }
+              return n > 0 ? <span className={`text-xs px-2 py-0.5 rounded-full ${produccionTab === 'ordenes' ? 'bg-white/20' : 'bg-amber-500 text-white'}`}>{n}</span> : null;
+            })()}
+          </button>
           <button 
             onClick={() => setProduccionTab('lotes')} 
             className={`px-4 py-2 rounded-xl font-semibold transition-colors flex items-center gap-2 ${produccionTab === 'lotes' ? 'bg-orange-500 text-white' : darkMode ? 'bg-neutral-800 text-neutral-300' : 'bg-white text-neutral-600 hover:bg-neutral-100'}`}
@@ -20934,12 +21304,14 @@ ${logoRootflow}^FS
           >
             <Layers size={18} />Fases
             {(() => {
-              const activos = lotes.filter(l => ['sembrado','creciendo'].includes(l.estado));
-              const enGerm = activos.filter(l => (l.fase || 'crecimiento') === 'germinacion').length;
+              const activos = lotes.filter(loteActivo); // V143: fase según el estado (los lotes antiguos no la traían)
+              const enGerm = activos.filter(l => faseDeLote(l) === 'germinacion').length;
               return enGerm > 0 ? <span className={`text-xs px-2 py-0.5 rounded-full ${produccionTab === 'fases' ? 'bg-white/20' : 'bg-amber-500 text-white'}`}>{enGerm}</span> : null;
             })()}
           </button>
         </div>
+
+        {produccionTab === 'ordenes' && renderOrdenesProduccion()}
 
         {produccionTab === 'lotes' && (
           <>
@@ -20965,10 +21337,15 @@ ${logoRootflow}^FS
                   <FilterableHeader label="Cosecha" field="fecha_cosecha_prevista" filters={filtrosLotes} onFilter={updateFilter(setFiltrosLotes)} type="date" />
                   <FilterableHeader label="Bandejas" field="bandejas" filters={filtrosLotes} onFilter={updateFilter(setFiltrosLotes)} type="number" />
                   <FilterableHeader label="Estado" field="estado" filters={filtrosLotes} onFilter={updateFilter(setFiltrosLotes)} type="select" options={estadoLoteOptions} />
+                  <th className="text-left px-4 py-3 text-sm font-bold">Ubicación</th>
                   <th className="text-right px-4 py-3 text-sm font-bold">Acciones</th>
                 </tr></thead>
                 <tbody>
-                  {lotesFiltrados.map(lote => {
+                  {(() => { // V143: huecos de cada lote (rack-balda-hueco)
+                    const huecosPorLote = {};
+                    loteBandejas.forEach(b => { (huecosPorLote[b.lote_id] = huecosPorLote[b.lote_id] || []).push(b); });
+                    return lotesFiltrados.map(lote => {
+                    const ubicacion = resumenHuecos(huecosPorLote[lote.id] || [], racksConfig) || (loteActivo(lote) ? lote.ubicacion_resumen : '') || '';
                     const producto = productos.find(p => p.id === lote.producto_id);
                     const config = estadoLoteConfig[lote.estado];
                     const Icon = config?.icon || Sprout;
@@ -20981,18 +21358,20 @@ ${logoRootflow}^FS
                         <td className="px-4 py-3"><p className={`text-sm ${darkMode ? 'text-neutral-300' : ''}`}>{formatDate(lote.fecha_cosecha_prevista)}</p>{lote.estado !== 'cosechado' && diasRestantes <= 2 && <p className="text-xs text-amber-600 font-bold">{diasRestantes <= 0 ? '¡Hoy!' : `En ${diasRestantes}d`}</p>}</td>
                         <td className={`px-4 py-3 font-bold ${darkMode ? 'text-white' : ''}`}>{lote.bandejas}</td>
                         <td className="px-4 py-3"><Badge className={config?.color}><Icon size={12} />{config?.label}</Badge></td>
+                        <td className="px-4 py-3 text-xs font-mono">{ubicacion ? ubicacion : loteActivo(lote) ? <button onClick={() => irAOrden(`colocar L-${lote.id}`)} className="text-amber-600 hover:underline font-sans" title="Sin hueco asignado">⚠️ sin hueco</button> : <span className="text-neutral-400">—</span>}</td>
                         <td className="px-4 py-3">
                           <div className="flex justify-end gap-1">
                             {lote.estado === 'cosechado' && <button onClick={() => imprimirEtiquetas(lote)} className="p-2 text-purple-600 hover:bg-purple-50 rounded-lg" title="Imprimir etiquetas"><Printer size={16} /></button>}
                             {lote.estado === 'creciendo' && <button onClick={() => handleCosecharLote(lote)} className="p-2 text-green-600 hover:bg-green-50 rounded-lg" title="Cosechar"><Check size={16} /></button>}
-                            {lote.estado === 'sembrado' && <button onClick={() => handleCambiarEstadoLote(lote, 'creciendo')} className="p-2 text-blue-600 hover:bg-blue-50 rounded-lg" title="Marcar creciendo"><Sun size={16} /></button>}
+                            {lote.estado === 'sembrado' && <button onClick={() => irAOrden(`pasar a luz L-${lote.id}`)} className="p-2 text-blue-600 hover:bg-blue-50 rounded-lg" title="Pasar a luz (te propongo los huecos)"><Sun size={16} /></button>}
                             <button onClick={() => { setEditingItem(lote); setShowModal('lote'); }} className="p-2 text-neutral-400 hover:text-orange-600 hover:bg-orange-50 rounded-lg"><Edit2 size={16} /></button>
                             <button onClick={() => handleDelete('lotes', lote.id)} className="p-2 text-neutral-400 hover:text-red-600 hover:bg-red-50 rounded-lg"><Trash2 size={16} /></button>
                           </div>
                         </td>
                       </tr>
                     );
-                  })}
+                  });
+                  })()}
                 </tbody>
               </table>
               </div>
@@ -21648,12 +22027,13 @@ ${logoRootflow}^FS
           <div className="space-y-5">
             {(() => {
               const hoy = new Date(); hoy.setHours(0,0,0,0);
-              const hoyStr = hoy.toISOString().slice(0,10);
+              const hoyStr = fechaLocalISO(hoy); // V143: fecha de Madrid (toISOString daba la de ayer de madrugada)
               
               // Clasificar lotes por fase
               const lotesActivos = lotes.filter(l => l.estado !== 'descartado');
-              const enGerminacion = lotesActivos.filter(l => (l.fase || '') === 'germinacion' || (!l.fase && l.estado === 'sembrado'));
-              const enCrecimiento = lotesActivos.filter(l => l.fase === 'crecimiento' || (!l.fase && l.estado === 'creciendo'));
+              // V143: la fase sale del estado (los lotes antiguos venían con «siembra» o sin fase)
+              const enGerminacion = lotes.filter(l => loteActivo(l) && faseDeLote(l) === 'germinacion');
+              const enCrecimiento = lotes.filter(l => loteActivo(l) && faseDeLote(l) === 'crecimiento');
               const enGranel = lotesActivos.filter(l => l.fase === 'granel');
               const enNevera = lotesActivos.filter(l => l.fase === 'nevera');
               
@@ -21663,12 +22043,16 @@ ${logoRootflow}^FS
               const racksNevera = racksConfig.filter(r => r.activo !== false && r.tipo === 'nevera');
               
               // Capacidades y ocupaciones
-              const capacidadGerm = racksGerm.reduce((s, r) => s + (r.num_baldas * r.bandejas_por_balda), 0);
-              const capacidadCrec = racksCrec.reduce((s, r) => s + (r.num_baldas * r.bandejas_por_balda), 0);
+              // V143: huecos ocupados de verdad en los racks de cada tipo (no las bandejas de los lotes de esa fase, que pueden estar en otro rack)
+              const ocupRacks = ocupacionRacks(racksConfig, loteBandejas);
+              const ocupacionTipo = rs => { const ids = new Set(rs.map(r => r.id)); return ocupRacks.filter(o => ids.has(o.rack.id)).reduce((acc, o) => ({ total: acc.total + o.total, ocupados: acc.ocupados + o.ocupados }), { total: 0, ocupados: 0 }); };
+              const huecosGerm = ocupacionTipo(racksGerm), huecosCrec = ocupacionTipo(racksCrec);
+              const capacidadGerm = huecosGerm.total;
+              const capacidadCrec = huecosCrec.total;
               const capacidadNevera = racksNevera.reduce((s, r) => s + (r.num_baldas * r.bandejas_por_balda), 0);
               
-              const bandejasGerm = loteBandejas.filter(lb => enGerminacion.some(l => l.id === lb.lote_id)).length;
-              const bandejasCrec = loteBandejas.filter(lb => enCrecimiento.some(l => l.id === lb.lote_id)).length;
+              const bandejasGerm = huecosGerm.ocupados;
+              const bandejasCrec = huecosCrec.ocupados;
               // Para nevera: contar unidades empaquetadas en productos con stock > 0
               const stockNevera = productos.filter(p => p.estado_inventario === 'empaquetado' && (p.stock || 0) > 0).reduce((s, p) => s + (p.stock || 0), 0);
               
@@ -21692,7 +22076,7 @@ ${logoRootflow}^FS
               for (let d = 0; d <= 7; d++) {
                 const fecha = new Date(hoy);
                 fecha.setDate(fecha.getDate() + d);
-                const fechaStr = fecha.toISOString().slice(0,10);
+                const fechaStr = fechaLocalISO(fecha); // V143
                 
                 const lotesEseDia = enCrecimiento.filter(l => {
                   if (!l.fecha_cosecha_prevista) return false;
@@ -21717,11 +22101,9 @@ ${logoRootflow}^FS
               // Listos para trasladar (germinación → crecimiento)
               const listosParaTraslado = enGerminacion.filter(l => {
                 if (!l.fecha_germinacion_inicio && !l.fecha_siembra) return false;
-                const inicio = new Date(l.fecha_germinacion_inicio || l.fecha_siembra);
                 const variedad = variedades.find(v => v.id === l.variedad_id);
-                const diasGerm = l.dias_germinacion || variedad?.dias_germinacion || 3;
-                const objetivo = new Date(inicio); objetivo.setDate(objetivo.getDate() + diasGerm);
-                return objetivo <= hoy;
+                // V143: los días de la variedad mandan (el lote traía 3 por defecto) y se cuenta en fechas de Madrid
+                return sumarDias(String(l.fecha_germinacion_inicio || l.fecha_siembra).slice(0, 10), diasGerminacionLote(l, variedad)) <= hoyStr;
               });
               
               const cambiarFase = async (lote, nuevaFase, extra = {}) => {
@@ -21754,7 +22136,7 @@ ${logoRootflow}^FS
                         <div className="flex-1 min-w-0">
                           <p className="text-xs text-amber-700 uppercase font-bold tracking-wide">Germinación</p>
                           <p className="text-2xl font-black text-amber-900">{enGerminacion.length}</p>
-                          <p className="text-xs text-amber-700">{bandejasGerm}b · {pctGerm}% ocup.</p>
+                          <p className="text-xs text-amber-700">{enGerminacion.reduce((s, l) => s + (l.bandejas || 0), 0)}b · racks {pctGerm}% ocup.</p>
                         </div>
                       </div>
                     </Card>
@@ -21764,7 +22146,7 @@ ${logoRootflow}^FS
                         <div className="flex-1 min-w-0">
                           <p className="text-xs text-green-700 uppercase font-bold tracking-wide">Crecimiento</p>
                           <p className="text-2xl font-black text-green-900">{enCrecimiento.length}</p>
-                          <p className="text-xs text-green-700">{bandejasCrec}b · {pctCrec}% ocup.</p>
+                          <p className="text-xs text-green-700">{enCrecimiento.reduce((s, l) => s + (l.bandejas || 0), 0)}b · racks {pctCrec}% ocup.</p>
                         </div>
                       </div>
                     </Card>
@@ -21868,22 +22250,25 @@ ${logoRootflow}^FS
 
                   {/* Lotes listos para trasladar */}
                   {listosParaTraslado.length > 0 && (
-                    <Card className="p-5 border-2 border-orange-300 bg-orange-50/50">
+                    <Card className="p-5 border-2 border-orange-300 bg-orange-50/50" data-rf-abierto>
                       <h3 className="text-lg font-bold text-orange-900 mb-3 flex items-center gap-2">
                         🚚 Listos para trasladar a crecimiento ({listosParaTraslado.length})
                       </h3>
+                      {listosParaTraslado.length > 1 && (
+                        <Button size="sm" className="mb-3" onClick={() => irAOrden(`pasar a luz ${listosParaTraslado.map(l => `L-${l.id}`).join(', ')}`)}>☀️ Pasar los {listosParaTraslado.length} a luz</Button>
+                      )}
                       <div className="space-y-2">
                         {listosParaTraslado.map(l => {
                           const variedad = variedades.find(v => v.id === l.variedad_id);
-                          const inicio = new Date(l.fecha_germinacion_inicio || l.fecha_siembra);
-                          const diasReales = Math.floor((hoy - inicio) / (1000*60*60*24));
+                          const diasReales = diasEntreISO(l.fecha_germinacion_inicio || l.fecha_siembra, hoyStr); // V143
                           return (
                             <div key={l.id} className="flex items-center justify-between gap-3 p-3 bg-white rounded-xl border border-orange-200">
                               <div className="flex-1 min-w-0">
                                 <p className="font-bold text-sm">{variedad?.nombre || 'Sin variedad'} · {l.bandejas} bandejas</p>
                                 <p className="text-xs text-neutral-500">Lote {l.codigo || '#'+l.id} · En germinación {diasReales} días</p>
                               </div>
-                              <Button onClick={() => cambiarFase(l, 'crecimiento')} className="bg-orange-600 hover:bg-orange-700">
+                              {/* V143: por Órdenes, para que proponga los huecos de luz y libere los de germinación */}
+                              <Button onClick={() => irAOrden(`pasar a luz L-${l.id}`)} className="bg-orange-600 hover:bg-orange-700">
                                 Trasladar →
                               </Button>
                             </div>
@@ -21929,9 +22314,8 @@ ${logoRootflow}^FS
                           <p className="text-sm text-neutral-400 text-center py-6">No hay lotes en germinación</p>
                         ) : enGerminacion.map(l => {
                           const variedad = variedades.find(v => v.id === l.variedad_id);
-                          const inicio = new Date(l.fecha_germinacion_inicio || l.fecha_siembra || hoy);
-                          const diasGerm = l.dias_germinacion || variedad?.dias_germinacion || 3;
-                          const diasReales = Math.floor((hoy - inicio) / (1000*60*60*24));
+                          const diasGerm = diasGerminacionLote(l, variedad); // V143: los de la variedad mandan
+                          const diasReales = Math.max(0, diasEntreISO(l.fecha_germinacion_inicio || l.fecha_siembra || hoyStr, hoyStr));
                           const pctProg = Math.min(100, Math.round(diasReales * 100 / diasGerm));
                           return (
                             <div key={l.id} className="p-3 bg-amber-50 border border-amber-200 rounded-xl">
@@ -22126,7 +22510,7 @@ ${logoRootflow}^FS
                             </div>
                           </div>
                           <div className="flex gap-1">
-                            <button onClick={() => { setEditingItem(rack); setShowModal('rackConfig'); }} className="p-1.5 text-neutral-400 hover:text-orange-600 hover:bg-orange-50 rounded"><Edit2 size={13} /></button>
+                            <button onClick={() => { setEditingItem(rack); setShowModal('rackConfig'); }} title="Editar rack" className="p-1.5 text-neutral-400 hover:text-orange-600 hover:bg-orange-50 rounded"><Edit2 size={13} /></button>
                             <button 
                               onClick={async () => {
                                 if (window.confirm(`¿Eliminar ${rack.nombre || rack.codigo}?\n\nLas bandejas asignadas a lotes quedarán sin rack.`)) {
@@ -25787,7 +26171,7 @@ Firma repartidor: _________________
       }).slice(0, 10); // Limitar a 10 pedidos
       
       // Mermas relacionadas
-      const mermasRelacionadas = mermas.filter(m => m.lote_id === lote.id);
+      const mermasRelacionadas = mermas.filter(m => String(m.lote_id) === String(lote.id)); // V143: mermas.lote_id es texto
       
       // Clientes que han recibido el producto
       const clientesRelacionados = [...new Set(pedidosRelacionados.map(p => p.cliente_id))]
@@ -36997,10 +37381,16 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
           }
           // Sincronizar ubicaciones en lote_bandejas
           if (loteId) {
+            // V143: cosechado o descartado no ocupa huecos (el trigger de la BD ya los ha liberado y apuntado)
+            const sinHuecos = ['cosechado', 'descartado'].includes(form.estado);
+            const antes = loteBandejas.filter(lb => Number(lb.lote_id) === Number(loteId)).map(lb => lb.codigo_ubicacion).sort();
+            const despues = sinHuecos ? [] : ubicaciones.map(u => u.codigo_ubicacion).sort();
+            const cambianHuecos = antes.join('|') !== despues.join('|');
             // Borrar las anteriores de este lote
-            await supabase.from('lote_bandejas').delete().eq('lote_id', loteId);
+            const { error: errBorrar } = await supabase.from('lote_bandejas').delete().eq('lote_id', loteId);
+            if (errBorrar) alert('⚠️ El lote se guardó, pero no se pudieron quitar sus huecos anteriores: ' + errBorrar.message);
             // Insertar las nuevas
-            if (ubicaciones.length > 0) {
+            if (!sinHuecos && !errBorrar && ubicaciones.length > 0) {
               const rows = ubicaciones.map(u => ({
                 lote_id: loteId,
                 rack_id: u.rack_id,
@@ -37014,6 +37404,25 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
                 console.error('Error ubicaciones:', errBand);
                 alert('⚠️ El lote se guardó, pero hubo un problema asignando algunas bandejas (puede que alguna ya estuviera ocupada): ' + errBand.message);
               }
+            }
+            // V143: trazabilidad — siembra nueva o cambio de huecos desde el formulario
+            if (!sinHuecos && (!editingItem?.id || cambianHuecos)) {
+              const rackDe = cod => ubicaciones.find(u => u.codigo_ubicacion === cod)?.rack_id ?? null;
+              const mov = {
+                lote_id: loteId,
+                tipo: editingItem?.id ? 'reubicacion' : 'siembra',
+                rack_origen_id: editingItem?.id ? (loteBandejas.find(lb => Number(lb.lote_id) === Number(loteId))?.rack_id ?? null) : null,
+                rack_destino_id: despues.length ? rackDe(despues[0]) : null,
+                ubicaciones_origen: editingItem?.id && antes.length ? antes : null,
+                ubicaciones_destino: despues.length ? despues : null,
+                bandejas_afectadas: form.bandejas || null,
+                notas: editingItem?.id ? 'Huecos cambiados en el formulario del lote' : 'Lote creado desde el formulario',
+                origen: 'formulario',
+              };
+              let { error: errMov } = await supabase.from('lote_movimientos').insert(mov);
+              if (errMov?.code === '42703') { const { origen, ...sinOrigen } = mov; ({ error: errMov } = await supabase.from('lote_movimientos').insert(sinOrigen)); }
+              if (errMov) console.warn('V143: no se apuntó el movimiento del lote', errMov);
+              refetchLoteMovimientos();
             }
             refetchLoteBandejas();
           }
@@ -37064,29 +37473,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
         />
       </Modal>}
       
-      {/* Modal Configuración de Rack */}
-      {showModal === 'rackConfig' && <Modal title={editingItem ? 'Editar Rack' : 'Nuevo Rack'} onClose={() => { setShowModal(null); setEditingItem(null); }} size="max-w-xl">
-        <RackConfigForm 
-          rack={editingItem} 
-          onSave={async (form) => {
-            try {
-              if (editingItem?.id) {
-                const { error } = await supabase.from('racks_config').update(form).eq('id', editingItem.id);
-                if (error) throw error;
-              } else {
-                const { error } = await supabase.from('racks_config').insert(form);
-                if (error) throw error;
-              }
-              refetchRacksConfig();
-              setShowModal(null);
-              setEditingItem(null);
-            } catch (e) {
-              alert('❌ Error: ' + e.message);
-            }
-          }} 
-          onCancel={() => { setShowModal(null); setEditingItem(null); }} 
-        />
-      </Modal>}
+      {/* V143: aquí había un segundo modal de rack idéntico (se abrían los dos a la vez); queda solo el de abajo */}
       {showModal === 'proveedor' && <Modal title={editingItem ? 'Editar Proveedor' : 'Nuevo Proveedor'} onClose={() => { setShowModal(null); setEditingItem(null); }}><ProveedorForm proveedor={editingItem} onSave={form => handleSave('proveedores', form, editingItem?.id)} onCancel={() => { setShowModal(null); setEditingItem(null); }} /></Modal>}
       {showModal === 'extractoBancario' && <Modal title={editingItem ? 'Editar Extracto Bancario' : 'Subir Extracto Bancario'} onClose={() => { setShowModal(null); setEditingItem(null); }} size="max-w-2xl">
         <ExtractoBancarioForm 
@@ -37220,13 +37607,17 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
           rack={editingItem} 
           onSave={async (form) => {
             try {
-              if (editingItem?.id) {
-                const { error } = await supabase.from('racks_config').update(form).eq('id', editingItem.id);
-                if (error) throw error;
-              } else {
-                const { error } = await supabase.from('racks_config').insert(form);
-                if (error) throw error;
+              // V143: sin el SQL V143 no existe bandejas_por_hueco: se guarda sin ella y se avisa
+              const guardar = async (datos) => editingItem?.id
+                ? supabase.from('racks_config').update(datos).eq('id', editingItem.id)
+                : supabase.from('racks_config').insert(datos);
+              let { error } = await guardar(form);
+              if (error && error.code === '42703' && 'bandejas_por_hueco' in form) {
+                const { bandejas_por_hueco, ...sinHueco } = form;
+                ({ error } = await guardar(sinHueco));
+                if (!error && (parseInt(bandejas_por_hueco, 10) || 1) > 1) alert('⚠️ Rack guardado, pero sin «bandejas por hueco»: ejecuta el SQL V143 en Supabase y vuelve a guardarlo.');
               }
+              if (error) throw error;
               refetchRacksConfig();
               setShowModal(null);
               setEditingItem(null);
