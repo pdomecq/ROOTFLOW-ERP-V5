@@ -378,6 +378,7 @@ export const MOTIVOS_APUNTE = {
   en_camino: 'Pagos de los últimos días que aún no han llegado al banco',
   ban_huerfano: 'Asientos de movimientos del banco que ya no existen',
   aportacion_sin_ingreso: 'Aportaciones que no salen en el BBVA',
+  reembolso_sin_salida: 'Reembolsos a socios que no salen en el BBVA', // V144
   ignorado: 'Avisos descartados',
   otros: 'Otros apuntes sin movimiento en el banco',
 };
@@ -422,7 +423,7 @@ const cercaDe = (m) => (a, b) => Math.abs(diasEntre(a.fecha, m.fecha)) - Math.ab
  *            faltaGasto?, regla?, socio?, ban?, cuentas?, duplicado? }], pendientes, aportacionesSinAsiento, gastosSinMovimiento,
  *            revisar, enCamino, sinFactura, cuadre, regularizacion: { fecha, saldoBanco, saldoContable, diferencia } | null, inicio, fin }
  */
-export function planContabilizarBanco({ movs = [], gastos = [], aportaciones = [], asientos = [], lineas = [], socios = [], reglas = [], ignorar = [] }) {
+export function planContabilizarBanco({ movs = [], gastos = [], aportaciones = [], reembolsos = [], asientos = [], lineas = [], socios = [], reglas = [], ignorar = [] }) {
   const ordenados = [...movs].sort((a, b) => dia(a.fecha).localeCompare(dia(b.fecha)) || (a.id || 0) - (b.id || 0));
   const inicio = ordenados.length ? dia(ordenados[0].fecha) : null;
   const fin = ordenados.length ? dia(ordenados[ordenados.length - 1].fecha) : null;
@@ -438,6 +439,17 @@ export function planContabilizarBanco({ movs = [], gastos = [], aportaciones = [
   // Aportaciones por transferencia: se casan con el ingreso del socio (mismo importe, ±6 días)
   const aportBanco = aportaciones.filter(a => !/efectivo|caja|metalico/i.test(String(a.metodo || '')));
   const aportUsadas = new Set();
+  // V144: reembolsos a socios con su asiento REE- (551 al debe contra el banco): se casan con el pago al socio (mismo importe, ±6 días)
+  const reembBanco = reembolsos.filter(r => !/efectivo|caja|metalico/i.test(String(r.metodo || '')) && refs.has(`REE-${r.id}`) && r2(r.importe) > 0);
+  const reembUsados = new Set();
+  const aliasSocio = (k) => ({ socio_nico: 'Nico', socio_peri: 'Peri', socio_guzman: 'Guzmán' }[k] || String(k || '').replace('socio_', ''));
+  const reembolsoDe = (m, conPista) => {
+    const socioM = socioDeMovimiento(m);
+    if (conPista && !socioM && clasificarMovimiento(m, socios) !== 'socios_salida') return null;
+    return reembBanco.filter(x => !reembUsados.has(x.id) && Math.abs(r2(x.importe) + r2(m.importe)) < 0.011 && Math.abs(diasEntre(x.fecha, m.fecha)) <= 6 && (!socioM || x.socio_clave === socioM))
+      .sort((a, b) => Math.abs(diasEntre(a.fecha, m.fecha)) - Math.abs(diasEntre(b.fecha, m.fecha)))[0] || null;
+  };
+  const filaReembolso = (fila, r) => { reembUsados.add(r.id); casados.add(`REE-${r.id}`); return { ...fila, estado: 'reembolso', reembolso: r, asientos: deRef(`REE-${r.id}`), detalle: `Reembolso a ${aliasSocio(r.socio_clave)} (asiento ${deRef(`REE-${r.id}`).map(a => a.numero).filter(Boolean).join(', ') || `REE-${r.id}`})` }; };
   const gastoUsado = new Set();
   const porBanco = (g) => ['banco', 'transferencia'].includes(g.forma_pago || 'banco');
   const gastosBanco = gastos.filter(g => porBanco(g) && r2(g.importe) > 0);
@@ -497,6 +509,9 @@ export function planContabilizarBanco({ movs = [], gastos = [], aportaciones = [
       continue;
     }
     if (imp < 0) {
+      // V144: pago a un socio que es un reembolso apuntado en Socios (con su asiento REE-)
+      const ree = reembolsoDe(m, true);
+      if (ree) { filas.push(filaReembolso(fila, ree)); continue; }
       const cands = gastosBanco.filter(g => !gastoUsado.has(g.id) && Math.abs(r2(g.importe) + imp) < 0.011 && Math.abs(diasEntre(g.fecha, m.fecha)) <= 20).sort(cercaDe(m));
       if (cands.length) { gastoUsado.add(cands[0].id); casados.add(`GAS-${cands[0].id}`); filas.push({ ...fila, estado: 'gasto', gasto: cands[0], gastos: [cands[0]], asientos: deRef(`GAS-${cands[0].id}`), detalle: `Gasto «${cands[0].concepto || cands[0].proveedor || cands[0].id}»` }); continue; }
       // Una transferencia que paga varias facturas a la vez (alquiler + agua + luz): 2 a 4 gastos que suman el cargo
@@ -507,6 +522,9 @@ export function planContabilizarBanco({ movs = [], gastos = [], aportaciones = [
         if (sel.length >= 2 && sel.length <= 4 && Math.abs(r2(sel.reduce((t, g) => t + r2(g.importe), 0)) + imp) < 0.011) combo = sel;
       }
       if (combo) { combo.forEach(g => { gastoUsado.add(g.id); casados.add(`GAS-${g.id}`); }); filas.push({ ...fila, estado: 'gasto', gasto: combo[0], gastos: combo, asientos: combo.flatMap(g => deRef(`GAS-${g.id}`)), detalle: `Gastos ${combo.map(g => `«${g.concepto || g.id}»`).join(' + ')}` }); continue; }
+      // V144: el BBVA no siempre pone el nombre del socio (un Bizum): si no es ningún gasto, se casa por importe y fecha
+      const reeSinPista = reembolsoDe(m, false);
+      if (reeSinPista && !['impuestos', 'comisiones', 'tarjeta_salida'].includes(tipo)) { filas.push(filaReembolso(fila, reeSinPista)); continue; }
     }
     let sug = contrapartidaSugerida(m, tipo);
     // V137: regla recordada («Recordar para los parecidos»)
@@ -562,6 +580,10 @@ export function planContabilizarBanco({ movs = [], gastos = [], aportaciones = [
     } else if (imp > 0 && (f.cuentas || []).includes('551')) {
       const a = aportBanco.filter(x => !aportUsadas.has(x.id) && refs.has(`APO-${x.id}`) && Math.abs(r2(x.importe) - imp) < 0.011 && Math.abs(diasEntre(x.fecha, m.fecha)) <= 6)[0];
       if (a) { aportUsadas.add(a.id); doble = { texto: `la aportación de ${String(a.socio_clave || '').replace('socio_', '')} del ${fd(a.fecha)}`, refs: [`APO-${a.id}`] }; }
+    } else if (imp < 0 && (f.cuentas || []).includes('551')) {
+      // V144: el pago al socio contabilizado aquí y además con el asiento de su reembolso (REE-)
+      const r = reembolsoDe(m, false);
+      if (r) { reembUsados.add(r.id); doble = { texto: `el reembolso a ${aliasSocio(r.socio_clave)} del ${fd(r.fecha)}`, refs: [`REE-${r.id}`] }; }
     }
     if (!doble) continue;
     f.duplicado = doble;
@@ -614,6 +636,7 @@ export function planContabilizarBanco({ movs = [], gastos = [], aportaciones = [
     const mb = ref.match(/^BAN-(\d+)(-D)?$/);
     if (mb && !movIds.has(mb[1])) { x.motivo = 'ban_huerfano'; revisar.push({ tipo: 'ban_huerfano', ...x, texto: `Asiento ${a.numero || ref} de un movimiento del banco que ya no existe` }); continue; }
     if (/^APO-/.test(ref)) { x.motivo = 'aportacion_sin_ingreso'; revisar.push({ tipo: 'aportacion_sin_ingreso', ...x, texto: `Aportación ${a.numero || ref} (${fe(n)}, ${fd(a.fecha)}) que no aparece en el BBVA` }); continue; }
+    if (/^REE-/.test(ref)) { x.motivo = 'reembolso_sin_salida'; revisar.push({ tipo: 'reembolso_sin_salida', ...x, texto: `Reembolso a socio ${a.numero || ref} (${fe(Math.abs(n))}, ${fd(a.fecha)}) que no sale en el BBVA` }); continue; } // V144
     x.motivo = 'otros';
     if (/^GAS-/.test(ref)) continue; // gastos cerca del principio o del final del extracto: pueden ser de otro mes
     revisar.push({ tipo: 'apunte_sin_movimiento', ...x, texto: `Asiento ${a.numero || ref} (${a.concepto || ref}) mueve ${fe(n)} en la 572 y no hay movimiento del banco` });

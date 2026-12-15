@@ -35,6 +35,7 @@ import { crearFetchSoloLectura, MENSAJE_SOLO_LECTURA, ROL_LECTOR_BD, esTokenLect
 import { ESTADOS_PROSPECCION, ESTADOS_ABIERTOS, estadoDe as estadoLocalProsp, esVisitado, normalizar as normalizarTexto, CAMPOS_IMPORTACION, leerHoja, prepararImportacion, geocodificarLocal, urlInversa, direccionDeInversa, distanciaKm, textoDistancia, resumenZonas, masCercanos, rutaGoogleMaps, comoLlegar, verEnGoogleMaps, emparejarConCRM, tipoClienteDeLocal, fechaDentroDe, DIAS_SEGUIMIENTO, claveLocal, cpValido, ordenarRuta, estadoDesdeLead } from './prospeccion.js'; // V142: prospección de restaurantes (mapa de Nico)
 import { FASES_LOTE, faseDeLote, loteActivo, refLote, celdasRack, ocupacionRacks, proponerHuecos, resumenHuecos, TIPOS_RACK, capacidadHueco, racksActivos as racksEnOrden } from './ubicaciones.js'; // V143: racks, baldas y huecos
 import { planificarOrden, textoResultado, agendaProduccion, textoAgenda, huecosDelPlan, NOMBRE_MOVIMIENTO, gramosTexto, fechaConDia, diasGerminacion as diasGerminacionLote } from './ordenesProduccion.js'; // V143: órdenes de producción (Guzmán y Muse)
+import { deudaSocios, TIPOS_551, lineasReembolso, asientoDeUnReembolso, ALIAS_SOCIO as ALIAS_SOCIO_551 } from './deudaSocios.js'; // V144: deuda con cada socio = saldo de la 551
 
 // V143: fecha local (Madrid) en AAAA-MM-DD; toISOString() da la de UTC y entre las 00:00 y la 01:00/02:00 sería la de ayer
 const fechaLocalISO = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -2841,8 +2842,11 @@ const MainApp = () => {
   // V137: reglas recordadas («Recordar para los parecidos») y avisos descartados, en ajustes_sistema (banco_reglas, banco_ignorar)
   const bancoReglas = useMemo(() => { try { const v = JSON.parse(ajustesSistema.find(a => a.clave === 'banco_reglas')?.valor || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } }, [ajustesSistema]);
   const bancoIgnorar = useMemo(() => { try { const v = JSON.parse(ajustesSistema.find(a => a.clave === 'banco_ignorar')?.valor || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } }, [ajustesSistema]);
-  const planBanco = useMemo(() => planContabilizarBanco({ movs: movimientosBanco, gastos, aportaciones: aportacionesSocios, asientos: asientosDB, lineas: asientoLineasDB, socios: tesoreria.socios, reglas: bancoReglas, ignorar: bancoIgnorar }),
-    [movimientosBanco, gastos, aportacionesSocios, asientosDB, asientoLineasDB, tesoreria.socios, bancoReglas, bancoIgnorar]);
+  const planBanco = useMemo(() => planContabilizarBanco({ movs: movimientosBanco, gastos, aportaciones: aportacionesSocios, reembolsos: reembolsosSocios, asientos: asientosDB, lineas: asientoLineasDB, socios: tesoreria.socios, reglas: bancoReglas, ignorar: bancoIgnorar }),
+    [movimientosBanco, gastos, aportacionesSocios, reembolsosSocios, asientosDB, asientoLineasDB, tesoreria.socios, bancoReglas, bancoIgnorar]); // V144: + reembolsos a socios (REE-)
+  // V144: lo que la empresa debe a cada socio = saldo de la 551 por socio (ya descuenta lo pasado a fondos propios con el acta)
+  const deuda551 = useMemo(() => deudaSocios({ asientos: asientosDB, lineas: asientoLineasDB, gastos, aportaciones: aportacionesSocios, reembolsos: reembolsosSocios }),
+    [asientosDB, asientoLineasDB, gastos, aportacionesSocios, reembolsosSocios]);
   const albaranPedidos = albaranPedidosData || [];
   // V64 - Insumos
   const insumos = insumosData || [];
@@ -18387,12 +18391,9 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
             className={`px-4 py-2 font-semibold border-b-2 transition-colors whitespace-nowrap ${gastosTab === 'deuda_socios' ? 'border-amber-500 text-amber-600' : 'border-transparent text-neutral-500 hover:text-neutral-700'}`}
           >
             {(() => {
-              const totalDeuda = gastos
-                .filter(g => (g.forma_pago || '').startsWith('socio_'))
-                .reduce((s, g) => s + (g.importe || 0), 0);
-              const totalReemb = (reembolsosSociosData || []).reduce((s, r) => s + (r.importe || 0), 0);
-              const pendiente = totalDeuda - totalReemb;
-              return `💸 Deuda Socios${pendiente > 0 ? ` (${formatCurrency(pendiente)})` : ''}`;
+              // V144: lo que se debe de verdad = saldo de la 551 por socio (antes: gastos − reembolsos, sin aportaciones ni el acta)
+              const pendiente = deuda551.totalPendiente;
+              return `💸 Deuda Socios${pendiente > 0.005 ? ` (${formatCurrency(pendiente)})` : ''}`;
             })()}
           </button>
           <button 
@@ -18996,9 +18997,11 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
                 
                 // Contribución total = gastos adelantados + aportaciones FFPP
                 const contribucionTotal = totalPagado + totalAportado;
-                // Saldo vivo pendiente de devolver = contribución − reembolsos
-                const saldoPendiente = contribucionTotal - totalReembolsado;
-                
+                // V144: lo que se le debe de verdad = saldo de su cuenta 551 (ya resta lo pasado a fondos propios con el acta
+                // y lo devuelto), más lo apuntado aquí que aún no tiene asiento. Antes era contribución − reembolsos (sin el acta).
+                const d551 = deuda551.socios.find(s => s.clave === clave) || { saldo551: 0, pendiente: 0, desglose: { gastos: 0, aportaciones: 0, otros: 0, capitalizado: 0, devuelto: 0 }, sinAsiento: { gastos: 0, aportaciones: 0, reembolsos: 0 }, apuntes: [] };
+                const saldoPendiente = d551.pendiente;
+
                 return {
                   clave, cfg,
                   gastos: gastosSocio,
@@ -19010,16 +19013,24 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
                   reembolsos: reembolsosSocio,
                   totalReembolsado,
                   saldoPendiente,
+                  d551,
                 };
               });
-              
+
               const totalGlobal = datosPorSocio.reduce((s, d) => s + d.totalPagado, 0);
               const aportadoGlobal = datosPorSocio.reduce((s, d) => s + d.totalAportado, 0);
               const contribucionGlobal = totalGlobal + aportadoGlobal;
               const reembolsadoGlobal = datosPorSocio.reduce((s, d) => s + d.totalReembolsado, 0);
-              const pendienteGlobal = contribucionGlobal - reembolsadoGlobal;
-              // V70: equilibrio — media de contribución viva y diferencia por socio
-              const mediaContribucion = datosPorSocio.length > 0 ? pendienteGlobal / datosPorSocio.length : 0;
+              const pendienteGlobal = deuda551.totalPendiente; // V144
+              // V144: totales del desglose de la 551 (lo apuntado sin asiento va sumado a su partida)
+              const tot551 = (k) => Math.round(datosPorSocio.reduce((s, d) => s + (d.d551.desglose[k] || 0), 0) * 100) / 100;
+              const sinAs = (k) => Math.round(datosPorSocio.reduce((s, d) => s + (d.d551.sinAsiento[k] || 0), 0) * 100) / 100;
+              const kpiGastos = tot551('gastos') + sinAs('gastos');
+              const kpiPuesto = tot551('aportaciones') + tot551('otros') + sinAs('aportaciones');
+              const kpiCapitalizado = -tot551('capitalizado');
+              const kpiDevuelto = -tot551('devuelto') + sinAs('reembolsos');
+              // V70: equilibrio — media de lo que se debe a cada uno y diferencia por socio
+              const mediaContribucion = datosPorSocio.length > 0 ? datosPorSocio.reduce((s, d) => s + d.saldoPendiente, 0) / datosPorSocio.length : 0;
               
               // V75: Export dedicado SOLO de gastos pagados como deuda a socio,
               // con lo que aportó cada socio en CADA gasto (sin mezclar aportaciones FFPP).
@@ -19192,10 +19203,11 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
                     <div className="flex items-start gap-3">
                       <div className="text-3xl">💸</div>
                       <div className="flex-1">
-                        <h3 className="font-bold text-amber-900 mb-1">Contribución de socios (gastos adelantados + aportaciones FFPP)</h3>
+                        <h3 className="font-bold text-amber-900 mb-1">Lo que la empresa debe a cada socio (cuenta 551)</h3>
                         <p className="text-xs text-amber-800">
-                          La contribución de cada socio suma los gastos que pagó de su bolsillo (551) más las inyecciones de fondos propios que hizo a la cuenta de la empresa. 
-                          El objetivo: que la contribución viva sea igual entre los tres para devolverla a partes iguales.
+                          {/* V144: sale de la contabilidad, no de sumar gastos y aportaciones */}
+                          Sale de la contabilidad: lo que cada uno pagó de su bolsillo o metió en la cuenta, menos lo que pasó a fondos propios con el acta (118) y lo que ya se le ha devuelto.
+                          Es lo que propone «Pagar», y al pagar se apunta solo su asiento (551 contra el banco o la caja).
                         </p>
                       </div>
                       <div className="flex flex-col gap-1.5 flex-shrink-0">
@@ -19215,7 +19227,9 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
                           'Gastos adelantados (€)': d.totalPagado.toFixed(2),
                           'Aportaciones FFPP (€)': d.totalAportado.toFixed(2),
                           'Contribución total (€)': d.contribucionTotal.toFixed(2),
+                          'Pasado a fondos propios (acta) (€)': (-(d.d551.desglose.capitalizado || 0)).toFixed(2), // V144
                           'Reembolsado (€)': d.totalReembolsado.toFixed(2),
+                          'Saldo 551 (€)': d.d551.saldo551.toFixed(2), // V144
                           'Saldo pendiente (€)': d.saldoPendiente.toFixed(2),
                           'Diferencia vs media (€)': (d.saldoPendiente - mediaContribucion).toFixed(2),
                           'Nº gastos': d.numGastos,
@@ -19227,14 +19241,42 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
                           'Gastos adelantados (€)': totalGlobal.toFixed(2),
                           'Aportaciones FFPP (€)': aportadoGlobal.toFixed(2),
                           'Contribución total (€)': contribucionGlobal.toFixed(2),
+                          'Pasado a fondos propios (acta) (€)': kpiCapitalizado.toFixed(2),
                           'Reembolsado (€)': reembolsadoGlobal.toFixed(2),
+                          'Saldo 551 (€)': deuda551.total551.toFixed(2),
                           'Saldo pendiente (€)': pendienteGlobal.toFixed(2),
                           'Diferencia vs media (€)': '',
                           'Nº gastos': '', 'Nº aportaciones': '', 'Nº reembolsos': '',
                         });
                         const wsResumen = XLSX.utils.json_to_sheet(resumenRows);
-                        wsResumen['!cols'] = [{wch:24},{wch:10},{wch:8},{wch:20},{wch:20},{wch:20},{wch:16},{wch:18},{wch:20},{wch:10},{wch:14},{wch:13}];
+                        wsResumen['!cols'] = [{wch:24},{wch:10},{wch:8},{wch:20},{wch:20},{wch:20},{wch:22},{wch:16},{wch:14},{wch:18},{wch:20},{wch:10},{wch:14},{wch:13}];
                         XLSX.utils.book_append_sheet(wb, wsResumen, 'Resumen');
+
+                        // V144: la cuenta 551 apunte a apunte, por socio (con el saldo acumulado)
+                        const filas551 = [];
+                        datosPorSocio.forEach(d => {
+                          let acumulado = 0;
+                          d.d551.apuntes.forEach(a => {
+                            acumulado = Math.round((acumulado + a.importe) * 100) / 100;
+                            filas551.push({
+                              'Socio': d.cfg.alias,
+                              'Fecha': formatDate(a.fecha),
+                              'Asiento': a.numero,
+                              'Referencia': a.referencia,
+                              'Concepto': a.concepto,
+                              'Tipo': TIPOS_551[a.tipo] || a.tipo,
+                              'Importe (€)': a.importe.toFixed(2),
+                              'Parte de (€)': a.parcial ? a.total.toFixed(2) : '',
+                              'Saldo (€)': acumulado.toFixed(2),
+                            });
+                          });
+                        });
+                        deuda551.sinAsignar.forEach(a => filas551.push({ 'Socio': '¿?', 'Fecha': formatDate(a.fecha), 'Asiento': a.numero, 'Referencia': a.referencia, 'Concepto': a.concepto, 'Tipo': 'Sin socio', 'Importe (€)': a.importe.toFixed(2), 'Parte de (€)': '', 'Saldo (€)': '' }));
+                        if (filas551.length > 0) {
+                          const ws551 = XLSX.utils.json_to_sheet(filas551);
+                          ws551['!cols'] = [{wch:8},{wch:11},{wch:8},{wch:18},{wch:50},{wch:28},{wch:12},{wch:12},{wch:12}];
+                          XLSX.utils.book_append_sheet(wb, ws551, 'Cuenta 551');
+                        }
                         
                         // Hoja 2: Detalle de gastos adelantados (todos los socios)
                         const gastosRows = [];
@@ -19310,66 +19352,80 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
                     </div>
                   </Card>
 
-                  {/* KPIs globales */}
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  {/* KPIs globales (V144: de la cuenta 551; suman lo pendiente) */}
+                  <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
                     <Card className="p-4">
                       <p className="text-xs text-neutral-500 uppercase font-bold mb-1">Gastos adelantados</p>
-                      <p className="text-2xl font-black">{formatCurrency(totalGlobal)}</p>
+                      <p className="text-2xl font-black">{formatCurrency(kpiGastos)}</p>
                       <p className="text-xs text-neutral-500">pagados de bolsillo</p>
                     </Card>
                     <Card className="p-4 bg-blue-50 border-blue-200">
-                      <p className="text-xs text-blue-700 uppercase font-bold mb-1">Aportaciones FFPP</p>
-                      <p className="text-2xl font-black text-blue-900">{formatCurrency(aportadoGlobal)}</p>
-                      <p className="text-xs text-blue-700">inyectado a la empresa</p>
+                      <p className="text-xs text-blue-700 uppercase font-bold mb-1">Dinero puesto</p>
+                      <p className="text-2xl font-black text-blue-900">+{formatCurrency(kpiPuesto)}</p>
+                      <p className="text-xs text-blue-700">aportaciones y fianza</p>
+                    </Card>
+                    <Card className="p-4 bg-violet-50 border-violet-200">
+                      <p className="text-xs text-violet-700 uppercase font-bold mb-1">A fondos propios</p>
+                      <p className="text-2xl font-black text-violet-900">−{formatCurrency(kpiCapitalizado)}</p>
+                      <p className="text-xs text-violet-700">acta (118), ya no se devuelve</p>
                     </Card>
                     <Card className="p-4 bg-green-50 border-green-200">
-                      <p className="text-xs text-green-700 uppercase font-bold mb-1">Ya reembolsado</p>
-                      <p className="text-2xl font-black text-green-900">{formatCurrency(reembolsadoGlobal)}</p>
-                      <p className="text-xs text-green-700">devuelto desde caja</p>
+                      <p className="text-xs text-green-700 uppercase font-bold mb-1">Ya devuelto</p>
+                      <p className="text-2xl font-black text-green-900">−{formatCurrency(kpiDevuelto)}</p>
+                      <p className="text-xs text-green-700">reembolsos a los socios</p>
                     </Card>
                     <Card className={`p-4 ${pendienteGlobal > 0 ? 'bg-amber-50 border-amber-300' : 'bg-neutral-50'}`}>
                       <p className={`text-xs uppercase font-bold mb-1 ${pendienteGlobal > 0 ? 'text-amber-700' : 'text-neutral-500'}`}>Pendiente de devolver</p>
                       <p className={`text-2xl font-black ${pendienteGlobal > 0 ? 'text-amber-900' : 'text-neutral-900'}`}>{formatCurrency(pendienteGlobal)}</p>
-                      <p className="text-xs text-neutral-500">contribución viva total</p>
+                      <p className="text-xs text-neutral-500">saldo de la 551</p>
                     </Card>
                   </div>
 
-                  {/* V70: Panel de equilibrio entre socios */}
-                  {pendienteGlobal > 0.01 && (
-                    <Card className="p-4 bg-indigo-50 border-2 border-indigo-200">
-                      <h3 className="font-bold text-indigo-900 mb-1">⚖️ Equilibrio de contribuciones</h3>
-                      <p className="text-xs text-indigo-700 mb-3">
-                        Para que los tres tengáis la misma contribución viva ({formatCurrency(mediaContribucion)} cada uno) y devolveros lo mismo a partes iguales:
-                      </p>
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-                        {datosPorSocio.map(d => {
-                          const diff = Math.round((d.saldoPendiente - mediaContribucion) * 100) / 100;
-                          const equilibrado = Math.abs(diff) < 0.01;
-                          return (
-                            <div key={d.clave} className={`rounded-xl p-3 border-2 ${equilibrado ? 'bg-green-50 border-green-300' : diff < 0 ? 'bg-white border-red-300' : 'bg-white border-blue-300'}`}>
-                              <div className="flex items-center gap-2 mb-1">
-                                <div className="w-6 h-6 rounded-full flex items-center justify-center text-white text-xs font-bold" style={{ backgroundColor: d.cfg.color }}>{d.cfg.alias.charAt(0)}</div>
-                                <span className="font-bold text-sm">{d.cfg.alias}</span>
-                              </div>
-                              <p className="text-xs text-neutral-500">Contribución viva: <strong className="text-neutral-900">{formatCurrency(d.saldoPendiente)}</strong></p>
-                              {equilibrado ? (
-                                <p className="text-xs font-bold text-green-700 mt-1">✓ En equilibrio</p>
-                              ) : diff < 0 ? (
-                                <p className="text-xs font-bold text-red-700 mt-1">Debe aportar {formatCurrency(Math.abs(diff))} para igualar</p>
-                              ) : (
-                                <p className="text-xs font-bold text-blue-700 mt-1">Va {formatCurrency(diff)} por encima de la media</p>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                      <p className="text-[10px] text-indigo-600 mt-2">💡 Los que van por debajo pueden igualar con una aportación de FFPP (botón "Aportar" en su tarjeta) o adelantando los próximos gastos.</p>
+                  {/* V144: avisos de la 551 (apuntes sin socio y lo apuntado aquí sin asiento) */}
+                  {(deuda551.sinAsignar.length > 0 || deuda551.gastosSinAsiento.length > 0 || deuda551.aportacionesSinAsiento.length > 0 || deuda551.reembolsosSinAsiento.length > 0) && (
+                    <Card className="p-4 bg-amber-50 border-2 border-amber-300 space-y-2" data-rf-abierto>
+                      <h3 className="font-bold text-amber-900">⚠️ Revisar la cuenta de los socios</h3>
+                      {deuda551.sinAsignar.length > 0 && (
+                        <div className="text-sm text-amber-900">
+                          <p className="font-semibold">⚠️ {deuda551.sinAsignar.length} apunte(s) de la 551 que no dicen de qué socio son ({formatCurrency(deuda551.sinAsignar.reduce((t, a) => t + a.importe, 0))}): no cuentan para nadie. Pon el nombre del socio en el concepto de la línea (Contabilidad → Libro diario).</p>
+                          <ul className="mt-1 space-y-0.5">
+                            {deuda551.sinAsignar.slice(0, 8).map((a, i) => <li key={i} className="text-xs">• {formatDate(a.fecha)} · {a.numero} {a.referencia} · {a.concepto} · <strong>{formatCurrency(a.importe)}</strong></li>)}
+                          </ul>
+                        </div>
+                      )}
+                      {deuda551.gastosSinAsiento.length > 0 && (
+                        <div className="flex items-center gap-2 flex-wrap text-sm text-amber-900">
+                          <span>⚠️ {deuda551.gastosSinAsiento.length} gasto(s) pagado(s) por socios sin asiento ({formatCurrency(deuda551.gastosSinAsiento.reduce((t, g) => t + (parseFloat(g.importe) || 0), 0))}): ya cuentan aquí, falta contabilizarlos.</span>
+                          <Button size="sm" variant="secondary" onClick={async () => {
+                            for (const g of deuda551.gastosSinAsiento) await crearAsientoDesdeGasto(g, proveedores.find(p => p.id === g.proveedor_id), true);
+                            refetchAsientos(); refetchAsientoLineas();
+                          }}>Crear sus asientos</Button>
+                        </div>
+                      )}
+                      {deuda551.aportacionesSinAsiento.length > 0 && (
+                        <p className="text-sm text-amber-900">⚠️ {deuda551.aportacionesSinAsiento.length} aportación(es) sin asiento ({formatCurrency(deuda551.aportacionesSinAsiento.reduce((t, a) => t + (parseFloat(a.importe) || 0), 0))}): ya cuentan aquí; se contabilizan en Tesorería → Contabilizar el banco.</p>
+                      )}
+                      {deuda551.reembolsosSinAsiento.length > 0 && (
+                        <div className="flex items-center gap-2 flex-wrap text-sm text-amber-900">
+                          <span>⚠️ {deuda551.reembolsosSinAsiento.length} reembolso(s) sin asiento ({formatCurrency(deuda551.reembolsosSinAsiento.reduce((t, r) => t + (parseFloat(r.importe) || 0), 0))}): ya están restados aquí, falta su asiento (551 contra el banco o la caja).</span>
+                          <Button size="sm" variant="secondary" onClick={() => crearAsientosBanco(deuda551.reembolsosSinAsiento.map(r => ({ fecha: String(r.fecha).slice(0, 10), concepto: `Reembolso a ${ALIAS_SOCIO_551[r.socio_clave] || r.socio_clave} de lo que le debe la sociedad`, referencia: `REE-${r.id}`, lineas: lineasReembolso(r.importe, r.socio_clave, r.metodo) })))}>Crear sus asientos</Button>
+                        </div>
+                      )}
                     </Card>
                   )}
 
-                  {/* Saldo por socio */}
+                  {/* Saldo por socio (V144: de su cuenta 551) */}
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                    {datosPorSocio.map(d => (
+                    {datosPorSocio.map(d => {
+                      const ds = d.d551.desglose;
+                      const sinAsiento = Math.round(((d.d551.sinAsiento.gastos || 0) + (d.d551.sinAsiento.aportaciones || 0) - (d.d551.sinAsiento.reembolsos || 0)) * 100) / 100;
+                      const fila = (texto, valor, color = '') => (
+                        <div className="flex justify-between text-sm">
+                          <span className="text-neutral-600">{texto}</span>
+                          <span className={`font-bold ${color}`}>{valor >= 0 ? '+' : '−'}{formatCurrency(Math.abs(valor))}</span>
+                        </div>
+                      );
+                      return (
                       <Card key={d.clave} className="p-5" style={{ borderTopWidth: '4px', borderTopColor: d.cfg.color }}>
                         <div className="flex items-center justify-between mb-3">
                           <div>
@@ -19383,43 +19439,65 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
                             <Button size="sm" onClick={() => { setEditingItem({ socio_clave: d.clave }); setShowModal('aportacionSocio'); }} className="bg-blue-600 hover:bg-blue-700">
                               <Plus size={14}/> Aportar
                             </Button>
-                            {d.saldoPendiente > 0 && (
-                              <Button size="sm" onClick={() => { setEditingItem({ socio_clave: d.clave, importe: d.saldoPendiente }); setShowModal('reembolso'); }} className="bg-green-600 hover:bg-green-700">
+                            {d.saldoPendiente > 0.005 && (
+                              <Button size="sm" onClick={() => { setEditingItem({ socio_clave: d.clave, importe: Math.round(d.saldoPendiente * 100) / 100 }); setShowModal('reembolso'); }} className="bg-green-600 hover:bg-green-700">
                                 <Plus size={14}/> Pagar
                               </Button>
                             )}
                           </div>
                         </div>
-                        
+
                         <div className="space-y-2">
-                          <div className="flex justify-between text-sm">
-                            <span className="text-neutral-600">Gastos adelantados:</span>
-                            <span className="font-bold">{formatCurrency(d.totalPagado)}</span>
-                          </div>
-                          <div className="flex justify-between text-sm">
-                            <span className="text-neutral-600">Aportaciones FFPP:</span>
-                            <span className="font-bold text-blue-700">+{formatCurrency(d.totalAportado)}</span>
-                          </div>
-                          <div className="flex justify-between text-sm">
-                            <span className="text-neutral-600">Reembolsado:</span>
-                            <span className="font-bold text-green-700">−{formatCurrency(d.totalReembolsado)}</span>
-                          </div>
+                          {fila('Gastos pagados de su bolsillo', ds.gastos || 0)}
+                          {fila('Dinero puesto en la empresa', (ds.aportaciones || 0) + (ds.otros || 0), 'text-blue-700')}
+                          {Math.abs(ds.capitalizado || 0) > 0.005 && fila('Pasado a fondos propios (acta)', ds.capitalizado, 'text-violet-700')}
+                          {fila('Devuelto por la empresa', ds.devuelto || 0, 'text-green-700')}
+                          {Math.abs(sinAsiento) > 0.005 && fila('⚠️ Apuntado aquí, sin asiento', sinAsiento, 'text-amber-700')}
                           <div className="flex justify-between border-t pt-2 mt-2">
-                            <span className="font-bold">Saldo a favor:</span>
-                            <span className={`text-xl font-black ${d.saldoPendiente > 0 ? 'text-amber-600' : 'text-neutral-400'}`}>
-                              {formatCurrency(d.saldoPendiente)}
+                            <span className="font-bold">{d.saldoPendiente < -0.005 ? 'Debe a la empresa:' : 'Se le debe:'}</span>
+                            <span className={`text-xl font-black ${d.saldoPendiente > 0.005 ? 'text-amber-600' : d.saldoPendiente < -0.005 ? 'text-red-600' : 'text-neutral-400'}`}>
+                              {formatCurrency(Math.abs(d.saldoPendiente))}
                             </span>
                           </div>
                         </div>
-                        
-                        <p className="text-[10px] text-neutral-400 mt-3">{d.numGastos} gastos · {d.aportaciones.length} aportaciones · {d.reembolsos.length} reembolsos</p>
+
+                        <p className="text-[10px] text-neutral-400 mt-3">{d.numGastos} gastos · {d.aportaciones.length} aportaciones · {d.reembolsos.length} reembolsos · {d.d551.apuntes.length} apuntes en la 551</p>
                       </Card>
-                    ))}
+                      );
+                    })}
                   </div>
+
+                  {/* V70 · V144: reparto de la deuda entre los tres (informativo: a cada uno se le devuelve lo suyo) */}
+                  {pendienteGlobal > 0.01 && (
+                    <Card className="p-4 bg-indigo-50 border-2 border-indigo-200">
+                      <h3 className="font-bold text-indigo-900 mb-1">⚖️ ¿Está igualada la deuda?</h3>
+                      <p className="text-xs text-indigo-700 mb-3">
+                        La media es {formatCurrency(mediaContribucion)} por socio. No hace falta igualarla: a cada uno se le devuelve lo suyo. Si preferís que vaya pareja, que adelante los próximos gastos el que va por debajo.
+                      </p>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                        {datosPorSocio.map(d => {
+                          const diff = Math.round((d.saldoPendiente - mediaContribucion) * 100) / 100;
+                          const equilibrado = Math.abs(diff) < 0.01;
+                          return (
+                            <div key={d.clave} className={`rounded-xl p-3 border-2 ${equilibrado ? 'bg-green-50 border-green-300' : 'bg-white border-indigo-200'}`}>
+                              <div className="flex items-center gap-2 mb-1">
+                                <div className="w-6 h-6 rounded-full flex items-center justify-center text-white text-xs font-bold" style={{ backgroundColor: d.cfg.color }}>{d.cfg.alias.charAt(0)}</div>
+                                <span className="font-bold text-sm">{d.cfg.alias}</span>
+                              </div>
+                              <p className="text-xs text-neutral-500">Se le debe: <strong className="text-neutral-900">{formatCurrency(d.saldoPendiente)}</strong></p>
+                              <p className={`text-xs font-bold mt-1 ${equilibrado ? 'text-green-700' : 'text-indigo-700'}`}>
+                                {equilibrado ? '✓ En la media' : `${formatCurrency(Math.abs(diff))} ${diff < 0 ? 'por debajo' : 'por encima'} de la media`}
+                              </p>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </Card>
+                  )}
 
                   {/* Historial detallado por socio (desplegable) */}
                   {datosPorSocio.map(d => (
-                    (d.gastos.length > 0 || d.reembolsos.length > 0 || d.aportaciones.length > 0) && (
+                    (d.gastos.length > 0 || d.reembolsos.length > 0 || d.aportaciones.length > 0 || d.d551.apuntes.length > 0) && (
                       <details key={d.clave} className="bg-white border rounded-xl">
                         <summary className="cursor-pointer p-4 font-semibold flex items-center justify-between gap-3 hover:bg-neutral-50">
                           <div className="flex items-center gap-2">
@@ -19429,11 +19507,48 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
                             <span>Detalle de {d.cfg.alias}</span>
                             <span className="text-xs text-neutral-500">({d.gastos.length} gastos · {d.aportaciones.length} aportaciones · {d.reembolsos.length} reembolsos)</span>
                           </div>
-                          <span className={`text-sm font-bold ${d.saldoPendiente > 0 ? 'text-amber-700' : 'text-green-700'}`}>
-                            {d.saldoPendiente > 0 ? formatCurrency(d.saldoPendiente) + ' pendiente' : '✓ Saldado'}
+                          <span className={`text-sm font-bold ${d.saldoPendiente > 0.005 ? 'text-amber-700' : d.saldoPendiente < -0.005 ? 'text-red-700' : 'text-green-700'}`}>
+                            {d.saldoPendiente > 0.005 ? formatCurrency(d.saldoPendiente) + ' pendiente' : d.saldoPendiente < -0.005 ? `Debe ${formatCurrency(-d.saldoPendiente)}` : '✓ Saldado'}
                           </span>
                         </summary>
                         <div className="px-4 pb-4 space-y-4">
+                          {/* V144: su cuenta 551 apunte a apunte, con el saldo acumulado (lo más reciente arriba) */}
+                          {d.d551.apuntes.length > 0 && (() => {
+                            let acumulado = 0;
+                            const conSaldo = d.d551.apuntes.map(a => { acumulado = Math.round((acumulado + a.importe) * 100) / 100; return { ...a, saldo: acumulado }; }).reverse();
+                            const colorTipo = { gastos: 'text-neutral-800', aportaciones: 'text-blue-700', otros: 'text-neutral-700', capitalizado: 'text-violet-700', devuelto: 'text-green-700' };
+                            return (
+                              <div>
+                                <p className="text-xs font-bold text-amber-800 uppercase mb-2">📒 Su cuenta 551 ({d.d551.apuntes.length} apuntes · saldo {formatCurrency(d.d551.saldo551)})</p>
+                                <div className="max-h-72 overflow-y-auto border rounded-lg">
+                                  <table className="w-full text-xs">
+                                    <thead className="bg-neutral-50 sticky top-0">
+                                      <tr>
+                                        <th className="text-left px-2 py-1.5">Fecha</th>
+                                        <th className="text-left px-2 py-1.5">Concepto</th>
+                                        <th className="text-right px-2 py-1.5">Importe</th>
+                                        <th className="text-right px-2 py-1.5">Saldo</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {conSaldo.map((a, i) => (
+                                        <tr key={`${a.asiento_id}-${i}`} className="border-t">
+                                          <td className="px-2 py-1 whitespace-nowrap">{formatDate(a.fecha)}</td>
+                                          <td className="px-2 py-1">
+                                            <span className={colorTipo[a.tipo] || ''}>{a.concepto}</span>
+                                            <span className="text-neutral-400"> · {a.numero || a.referencia}</span>
+                                            {a.parcial && <Badge className="ml-1 bg-amber-100 text-amber-700 text-[10px]">su parte de {formatCurrency(Math.abs(a.total))}</Badge>}
+                                          </td>
+                                          <td className={`px-2 py-1 text-right font-semibold whitespace-nowrap ${a.importe < 0 ? 'text-green-700' : ''}`}>{a.importe < 0 ? '−' : '+'}{formatCurrency(Math.abs(a.importe))}</td>
+                                          <td className="px-2 py-1 text-right whitespace-nowrap">{formatCurrency(a.saldo)}</td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            );
+                          })()}
                           {/* V70: Aportaciones FFPP */}
                           {d.aportaciones.length > 0 && (
                             <div>
@@ -19498,8 +19613,12 @@ ol { margin:3px 0 3px 18px; padding:0; } li { margin:1px 0; }
                                         <Edit2 size={12} />
                                       </button>
                                       <button onClick={async () => {
-                                        if (window.confirm(`¿Eliminar reembolso de ${formatCurrency(r.importe)}?`)) {
-                                          await supabase.from('reembolsos_socios').delete().eq('id', r.id);
+                                        // V144: con su asiento REE- (si lo tiene); el de un pago contabilizado desde el banco (BAN-) no se toca
+                                        const conAsiento = deuda551.asientoDeReembolso[r.id] === `REE-${r.id}`;
+                                        if (window.confirm(`¿Eliminar reembolso de ${formatCurrency(r.importe)}?${conAsiento ? '\n\nTambién se borra su asiento (551 contra el banco o la caja).' : ''}`)) {
+                                          const { error } = await supabase.from('reembolsos_socios').delete().eq('id', r.id);
+                                          if (error) { alert('❌ No se pudo eliminar: ' + error.message); return; }
+                                          if (conAsiento) await deshacerAsientoBanco(`REE-${r.id}`, null);
                                           refetchReembolsosSocios();
                                         }
                                       }} className="text-neutral-400 hover:text-red-600">
@@ -31656,17 +31775,18 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
     );
   };
   // ==================== REEMBOLSO SOCIO FORM V47 ====================
-  const ReembolsoSocioForm = ({ reembolso, onSave, onCancel }) => {
+  const ReembolsoSocioForm = ({ reembolso, inicial, onSave, onCancel }) => {
     const socioConfig = {
       socio_nico: { nombre: 'Nicolás Bustamante', alias: 'Nico', color: '#3B82F6' },
       socio_peri: { nombre: 'Pedro Domecq (Peri)', alias: 'Peri', color: '#F97316' },
       socio_guzman: { nombre: 'Domingo de Guzmán', alias: 'Guzmán', color: '#22C55E' },
     };
 
+    // V144: «Pagar» trae el socio y lo que se le debe (antes se abría siempre con Peri y 0 €)
     const initialForm = reembolso || {
-      socio_clave: 'socio_peri',
-      fecha: new Date().toISOString().split('T')[0],
-      importe: 0,
+      socio_clave: inicial?.socio_clave || 'socio_peri',
+      fecha: hoyLocalISO(),
+      importe: Number(inicial?.importe) > 0 ? Math.round(Number(inicial.importe) * 100) / 100 : 0,
       concepto: 'Reembolso deuda a socio',
       metodo: 'transferencia',
       referencia: '',
@@ -31677,13 +31797,15 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
     const [form, setForm] = useState(initialForm);
     const [uploading, setUploading] = useState(false);
 
-    // Calcular saldo actual del socio elegido
-    const gastosSocio = gastos.filter(g => g.forma_pago === form.socio_clave);
-    const totalPagado = gastosSocio.reduce((s, g) => s + (g.importe || 0), 0);
-    const otrosReembolsos = reembolsosSocios.filter(r => r.socio_clave === form.socio_clave && r.id !== reembolso?.id);
-    const totalReembolsadoAntes = otrosReembolsos.reduce((s, r) => s + (r.importe || 0), 0);
-    const saldoActual = totalPagado - totalReembolsadoAntes;
-    const saldoTrasReembolso = saldoActual - (form.importe || 0);
+    // V144: saldo = lo que se le debe según su cuenta 551 (con el acta y lo ya devuelto); al editar, este reembolso se suma de vuelta
+    const saldoDe = (clave) => {
+      const s = deuda551.socios.find(x => x.clave === clave);
+      const propio = reembolso?.id && reembolso.socio_clave === clave ? (Number(reembolso.importe) || 0) : 0;
+      return Math.round(((s?.pendiente || 0) + propio) * 100) / 100;
+    };
+    const totalPagado = deuda551.socios.find(x => x.clave === form.socio_clave)?.desglose.gastos || 0;
+    const saldoActual = saldoDe(form.socio_clave);
+    const saldoTrasReembolso = Math.round((saldoActual - (form.importe || 0)) * 100) / 100;
 
     const handleFileUpload = async (e) => {
       const file = e.target.files?.[0];
@@ -31710,16 +31832,12 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
           <label className="block text-sm font-semibold text-neutral-700 mb-2">¿A qué socio se le paga?</label>
           <div className="grid grid-cols-3 gap-2">
             {Object.entries(socioConfig).map(([clave, cfg]) => {
-              const gst = gastos.filter(g => g.forma_pago === clave);
-              const totPag = gst.reduce((s,g) => s+(g.importe||0), 0);
-              const reembs = reembolsosSocios.filter(r => r.socio_clave === clave && r.id !== reembolso?.id);
-              const reemb = reembs.reduce((s,r) => s+(r.importe||0), 0);
-              const saldo = totPag - reemb;
+              const saldo = saldoDe(clave); // V144: de la 551
               const seleccionado = form.socio_clave === clave;
               return (
                 <button
                   key={clave} type="button"
-                  onClick={() => setForm({...form, socio_clave: clave})}
+                  onClick={() => setForm({...form, socio_clave: clave, ...(reembolso?.id ? {} : { importe: Math.max(0, saldo) })})} /* V144: un pago nuevo propone lo que se le debe */
                   className={`p-3 rounded-xl border-2 text-left transition-all ${seleccionado ? 'shadow-md' : 'hover:shadow-sm'}`}
                   style={{ borderColor: seleccionado ? cfg.color : '#E5E7EB', backgroundColor: seleccionado ? cfg.color + '15' : 'white' }}
                 >
@@ -31740,11 +31858,11 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
         {/* Resumen del estado actual */}
         <div className="bg-neutral-50 border border-neutral-200 rounded-xl p-3 grid grid-cols-3 gap-2 text-sm">
           <div>
-            <p className="text-[10px] text-neutral-500 uppercase font-bold">Total adelantado</p>
+            <p className="text-[10px] text-neutral-500 uppercase font-bold">Gastos que pagó</p>
             <p className="font-bold">{formatCurrency(totalPagado)}</p>
           </div>
           <div>
-            <p className="text-[10px] text-neutral-500 uppercase font-bold">Saldo actual</p>
+            <p className="text-[10px] text-neutral-500 uppercase font-bold">Se le debe (551)</p>
             <p className="font-bold text-amber-700">{formatCurrency(saldoActual)}</p>
           </div>
           <div>
@@ -32745,6 +32863,13 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
       if (e2) alert('⚠️ El asiento ya está en la caja, pero no he podido marcar la aportación como efectivo: ' + e2.message);
       else refetchAportacionesSocios();
     }
+    // V144: igual con un reembolso a socio pagado en mano
+    const ree = String(x.ref || x.asiento?.referencia || '').match(/^REE-(\d+)$/);
+    if (ree) {
+      const { error: e3 } = await supabase.from('reembolsos_socios').update({ metodo: 'efectivo' }).eq('id', Number(ree[1]));
+      if (e3) alert('⚠️ El asiento ya está en la caja, pero no he podido marcar el reembolso como efectivo: ' + e3.message);
+      else refetchReembolsosSocios();
+    }
     refetchAsientoLineas();
   };
   // Pago contabilizado sin factura que ya tiene factura: se borra su asiento BAN- y se registra el gasto (con su asiento e IVA)
@@ -32757,7 +32882,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
   const exportarConciliacionBanco = async () => {
     await cargarXLSX(); // V134
     const pb = planBanco;
-    const ESTADO_TXT = { cobro: 'Cobro de factura', gasto: 'Pago de gasto', aportacion: 'Aportación de socio', asiento: 'Contabilizado', compensado: 'Se compensa', proponer: 'SIN ASIENTO' };
+    const ESTADO_TXT = { cobro: 'Cobro de factura', gasto: 'Pago de gasto', aportacion: 'Aportación de socio', reembolso: 'Reembolso a socio', asiento: 'Contabilizado', compensado: 'Se compensa', proponer: 'SIN ASIENTO' };
     const d10 = (f) => String(f || '').slice(0, 10);
     const libro = [...pb.filas].sort((a, b) => d10(a.mov.fecha).localeCompare(d10(b.mov.fecha)) || a.mov.id - b.mov.id).map(f => ({
       Fecha: d10(f.mov.fecha), 'Fecha valor': d10(f.mov.fecha_valor), Concepto: f.mov.concepto || '', Ordenante: f.mov.contraparte || '',
@@ -32815,7 +32940,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
     const tarjeta = tesoreria.tarjeta5201 || 0;
     const fcorta = (d) => new Date(`${String(d).slice(0, 10)}T12:00:00`).toLocaleDateString('es-ES', { day: '2-digit', month: 'short', year: '2-digit' });
     const mesLargo = (ym) => { const t = new Date(`${ym}-15T12:00:00`).toLocaleDateString('es-ES', { month: 'long', year: 'numeric' }); return t.charAt(0).toUpperCase() + t.slice(1); };
-    const ESTADO = { cobro: ['💶', 'Cobro de factura', 'bg-green-50 text-green-700 border-green-200'], gasto: ['🧾', 'Pago de gasto', 'bg-neutral-50 text-neutral-700 border-neutral-200'], aportacion: ['🤝', 'Aportación', 'bg-sky-50 text-sky-700 border-sky-200'], asiento: ['📒', 'Contabilizado', 'bg-neutral-50 text-neutral-700 border-neutral-200'], compensado: ['↔️', 'Se compensa', 'bg-neutral-50 text-neutral-500 border-neutral-200'], proponer: ['⏳', 'Sin asiento', 'bg-amber-50 text-amber-800 border-amber-200'] };
+    const ESTADO = { cobro: ['💶', 'Cobro de factura', 'bg-green-50 text-green-700 border-green-200'], gasto: ['🧾', 'Pago de gasto', 'bg-neutral-50 text-neutral-700 border-neutral-200'], aportacion: ['🤝', 'Aportación', 'bg-sky-50 text-sky-700 border-sky-200'], reembolso: ['💸', 'Reembolso a socio', 'bg-sky-50 text-sky-700 border-sky-200'], asiento: ['📒', 'Contabilizado', 'bg-neutral-50 text-neutral-700 border-neutral-200'], compensado: ['↔️', 'Se compensa', 'bg-neutral-50 text-neutral-500 border-neutral-200'], proponer: ['⏳', 'Sin asiento', 'bg-amber-50 text-amber-800 border-amber-200'] };
     const btn = 'px-2 py-1 rounded-lg border bg-white text-xs font-semibold hover:bg-neutral-50 whitespace-nowrap disabled:opacity-50';
     // filtros (por contabilizar y todos)
     const fq = nrmBanco(cbFiltro.q);
@@ -32887,7 +33012,7 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
         </div>
       );
     };
-    const ICO = { gasto_borrado: '🗑️', gasto_descuadrado: '🔁', duplicado: '👯', ban_huerfano: '🗑️', cobro_sin_ingreso: '💶', cobro_importe: '💶', cobro_sin_asiento: '💶', hacienda_cuenta: '🏛️', aportacion_sin_ingreso: '🤝', apunte_sin_movimiento: '❓' };
+    const ICO = { gasto_borrado: '🗑️', gasto_descuadrado: '🔁', duplicado: '👯', ban_huerfano: '🗑️', cobro_sin_ingreso: '💶', cobro_importe: '💶', cobro_sin_asiento: '💶', hacienda_cuenta: '🏛️', aportacion_sin_ingreso: '🤝', reembolso_sin_salida: '💸', apunte_sin_movimiento: '❓' }; // V144: + reembolsos
     const accionesRevisar = (x) => {
       switch (x.tipo) {
         case 'gasto_borrado':
@@ -32905,7 +33030,8 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
         }
         case 'cobro_sin_asiento': return <button className={btn} disabled={contaTrabajando} onClick={() => contabilizarDiferenciaCobro(x, '430')}>Crear el asiento del cobro</button>;
         case 'hacienda_cuenta': return <><button className={btn} onClick={() => corregirCuentaHacienda(x)}>Pasar a la {x.a}</button><button className={btn} onClick={() => ignorarAvisoBanco(`hac-${x.mov.id}`)}>Está bien así</button></>;
-        case 'aportacion_sin_ingreso': return <><button className={btn} onClick={() => pasarApunteACaja(x)}>Fue en efectivo (caja)</button><button className={btn} onClick={() => ignorarAvisoBanco(`apunte-${x.asiento.id}`)}>Ignorar</button></>;
+        case 'aportacion_sin_ingreso':
+        case 'reembolso_sin_salida': return <><button className={btn} onClick={() => pasarApunteACaja(x)}>Fue en efectivo (caja)</button><button className={btn} onClick={() => ignorarAvisoBanco(`apunte-${x.asiento.id}`)}>Ignorar</button></>; // V144: + reembolsos
         case 'apunte_sin_movimiento': return <button className={btn} onClick={() => ignorarAvisoBanco(`apunte-${x.asiento.id}`)}>Ignorar</button>;
         default: return null;
       }
@@ -38285,21 +38411,42 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
       )}
       
       {showModal === 'reembolso' && <Modal title={editingItem?.id ? 'Editar Reembolso' : 'Registrar Reembolso a Socio'} onClose={() => { setShowModal(null); setEditingItem(null); }} size="max-w-2xl">
-        <ReembolsoSocioForm 
+        <ReembolsoSocioForm
           reembolso={editingItem?.id ? editingItem : null}
+          inicial={editingItem?.id ? null : editingItem}
           onSave={async (form) => {
             try {
+              // V144: el reembolso lleva su asiento REE-<id> (551 al debe contra el banco o la caja), salvo que su pago
+              // ya esté contabilizado desde el banco (BAN-, 551 al debe del mismo socio e importe): así baja la 551 al momento
+              // y «Contabilizar el banco» casa el pago con él en vez de proponerlo otra vez.
+              const datosAsiento = (r) => ({ fecha: String(r.fecha).slice(0, 10), concepto: `Reembolso a ${ALIAS_SOCIO_551[r.socio_clave] || r.socio_clave} de lo que le debe la sociedad`, referencia: `REE-${r.id}`, lineas: lineasReembolso(r.importe, r.socio_clave, r.metodo) });
+              const datos551 = { asientos: asientosDB, lineas: asientoLineasDB, gastos, aportaciones: aportacionesSocios, reembolsos: reembolsosSocios };
+              let avisoAsiento = '';
               if (editingItem?.id) {
-                const { error } = await supabase.from('reembolsos_socios').update(form).eq('id', editingItem.id);
+                const { data: guardado, error } = await supabase.from('reembolsos_socios').update(form).eq('id', editingItem.id).select().single();
                 if (error) throw error;
+                const antes = editingItem;
+                const cambia = ['socio_clave', 'fecha', 'importe', 'metodo'].some(k => String(antes[k] ?? '') !== String(guardado[k] ?? ''));
+                const asientoActual = deuda551.asientoDeReembolso[guardado.id] || null;
+                if (asientoActual === `REE-${guardado.id}` && cambia) {
+                  const borrado = await deshacerAsientoBanco(`REE-${guardado.id}`, null);
+                  if (borrado && await crearAsientosBanco([datosAsiento(guardado)])) avisoAsiento = '\n\n📒 Su asiento se ha rehecho.';
+                } else if (!asientoActual) {
+                  if (await crearAsientosBanco([datosAsiento(guardado)])) avisoAsiento = '\n\n📒 Asiento creado (551 contra el banco).';
+                } else if (cambia) {
+                  avisoAsiento = `\n\n⚠️ Su pago está contabilizado desde el banco (${asientoActual}): si cambia el importe, revísalo en Tesorería → Contabilizar el banco.`;
+                }
               } else {
-                const { error } = await supabase.from('reembolsos_socios').insert(form);
+                const { data: nuevo, error } = await supabase.from('reembolsos_socios').insert(form).select().single();
                 if (error) throw error;
+                const previo = asientoDeUnReembolso(nuevo, datos551);
+                if (previo) avisoAsiento = `\n\n📒 Su pago ya estaba contabilizado desde el banco (${previo}): no se crea otro asiento.`;
+                else if (await crearAsientosBanco([datosAsiento(nuevo)])) avisoAsiento = `\n\n📒 Asiento creado: 551 contra ${/efectivo|caja/i.test(nuevo.metodo || '') ? 'la caja (570)' : 'el banco (572)'}.`;
               }
               refetchReembolsosSocios();
               setShowModal(null);
               setEditingItem(null);
-              alert(`✅ Reembolso ${editingItem?.id ? 'actualizado' : 'registrado'} correctamente`);
+              alert(`✅ Reembolso ${editingItem?.id ? 'actualizado' : 'registrado'} correctamente${avisoAsiento}`);
             } catch (e) {
               if (e.message?.includes('does not exist') || e.code === '42P01') {
                 alert('❌ Falta ejecutar el SQL V47 en Supabase (tabla reembolsos_socios no existe).');
