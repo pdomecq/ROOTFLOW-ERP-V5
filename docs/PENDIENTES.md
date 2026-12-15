@@ -52,13 +52,13 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 
 ## 2b. 🟠 Prospección (V142): ponerla en marcha
 
-- Ejecutar el SQL V142 (`supabase/sql/ROOTFLOW-SQL-V142-PROSPECCION.sql`) y subir la V142 a producción (falta el OK de Peri). El paso 8 del SQL añade «Prospección» a quien ya ve Leads con una lista de secciones propia (Nico y Guzmán); la cuenta de Instinct la puede consultar (`lector_habilitar`).
+- ✅ SQL V142 ejecutado y V142 en producción (15-dic). Nico y Guzmán ya ven «Prospección»; la cuenta de Instinct la puede consultar.
 - Importar el Excel de los 5.000 bares y restaurantes (Prospección → Importar listado). Con el conector de Drive no se encuentra en la carpeta compartida: subirlo desde el ordenador. Se sitúan en el mapa solos con CartoCiudad: unos 15-20 minutos con el ERP abierto (se puede pausar y seguir otro día).
 - Siguiente paso del CRM pedido por Peri («cosas de ARM»): salud de cada cliente (frecuencia y caída de pedidos, días sin pedir), aviso de clientes en riesgo y próxima acción por cliente.
 
 ## 2c. 🟠 Órdenes de producción (V143): ponerlas en marcha
 
-- Ejecutar el SQL V143 (`supabase/sql/ROOTFLOW-SQL-V143-ORDENES-PRODUCCION.sql`) y subir la V143 a producción (falta el OK de Peri). El SQL pone la fase de los 55 lotes según su estado (todos estaban en «siembra») y libera los 15 huecos que seguían ocupando L-56, L-57 y L-58, ya cosechados. Cada uno queda apuntado como movimiento con origen `v143`.
+- ✅ SQL V143 ejecutado y V143 en producción (15-dic): 46 lotes cosechados y 9 en germinación; liberados los 15 huecos de L-56, L-57 y L-58 (movimientos con origen `v143`).
 - **Rack GC** («RACK METAL GRANDE»): en el ERP es de luz (crecimiento). Si en realidad es de germinación, hay que cambiarle el tipo en Producción → Racks. Si en germinación se apilan bandejas, también hay que poner cuántas caben por hueco («Bandejas por hueco»), en ese rack y en GA y GB. Preguntarlo a Guzmán.
 - **Días de cada variedad**: la Planificación y el aviso de siembra (`calcularSiembraHoy`) cuentan el ciclo como `dias_germinacion + dias_luz`, pero los lotes usan `dias_crecimiento` como ciclo total. Además, `dias_luz` vale 10 por defecto en muchas variedades (en el Rábano Red, 3 + 10 = 13 días frente a los 6 de su ciclo). Hay que revisar con Guzmán los días de cada variedad en Productos → Variedades y dejar una sola regla.
 - Darle a Muse las instrucciones de `docs/GUIA-MUSE-PRODUCCION.md` §7 (también en la última página del PDF `public/guia-muse-produccion.pdf`): que use Producción → Órdenes (o el enlace `?orden=`), lea la propuesta, pulse «Confirmar y apuntar» y devuelva el texto de la respuesta. Hasta entonces sigue creando los lotes por el formulario, que ahora también apunta el movimiento de siembra.
