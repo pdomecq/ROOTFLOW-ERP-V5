@@ -35,6 +35,8 @@ import { crearFetchSoloLectura, MENSAJE_SOLO_LECTURA, ROL_LECTOR_BD, esTokenLect
 import { ESTADOS_PROSPECCION, ESTADOS_ABIERTOS, estadoDe as estadoLocalProsp, esVisitado, normalizar as normalizarTexto, CAMPOS_IMPORTACION, leerHoja, prepararImportacion, geocodificarLocal, urlInversa, direccionDeInversa, distanciaKm, textoDistancia, resumenZonas, masCercanos, rutaGoogleMaps, comoLlegar, verEnGoogleMaps, emparejarConCRM, tipoClienteDeLocal, fechaDentroDe, DIAS_SEGUIMIENTO, claveLocal, cpValido, ordenarRuta, estadoDesdeLead } from './prospeccion.js'; // V142: prospección de restaurantes (mapa de Nico)
 import { FASES_LOTE, faseDeLote, loteActivo, refLote, celdasRack, ocupacionRacks, proponerHuecos, resumenHuecos, TIPOS_RACK, capacidadHueco, racksActivos as racksEnOrden } from './ubicaciones.js'; // V143: racks, baldas y huecos
 import { planificarOrden, textoResultado, agendaProduccion, textoAgenda, huecosDelPlan, NOMBRE_MOVIMIENTO, gramosTexto, fechaConDia, diasGerminacion as diasGerminacionLote } from './ordenesProduccion.js'; // V143: órdenes de producción (Guzmán y Muse)
+import { saludClientes, ESTADOS_SALUD, fmtDias as fmtDiasSalud } from './saludClientes.js'; // V144: salud de cada cliente (riesgo de baja)
+import { agendaComercial, enlaceWhatsApp, enlaceIr, rutaMoto } from './agendaComercial.js'; // V144: agenda «Hoy» del comercial (leads, locales y clientes juntos)
 import { deudaSocios, TIPOS_551, lineasReembolso, asientoDeUnReembolso, ALIAS_SOCIO as ALIAS_SOCIO_551 } from './deudaSocios.js'; // V144: deuda con cada socio = saldo de la 551
 
 // V143: fecha local (Madrid) en AAAA-MM-DD; toISOString() da la de UTC y entre las 00:00 y la 01:00/02:00 sería la de ayer
@@ -1293,6 +1295,102 @@ const FichaLocalProspeccion = ({ local, visitas = [], esLector, distancia, lead,
   );
 };
 
+// V144: seguimiento de un cliente (gestión de cuentas): su salud (cada cuánto pide, cuánto lleva sin pedir, tendencia),
+// apuntar una gestión en dos toques (tipo, resultado, qué se habló y cuándo volver) y su historial (también el de cuando era lead).
+// Fuera de MainApp para que un repintado (tiempo real) no borre lo que se está escribiendo.
+const TIPOS_GESTION_CLIENTE = [['llamada', '📞', 'Llamada'], ['whatsapp', '💬', 'WhatsApp'], ['visita', '🏍️', 'Visita'], ['email', '✉️', 'Email'], ['muestra', '🎁', 'Muestra'], ['nota', '📝', 'Nota']];
+const RESULTADOS_GESTION = [['positivo', '👍', 'Bien'], ['neutro', '😐', 'Normal'], ['negativo', '👎', 'Mal'], ['sin_respuesta', '🔇', 'No contesta']];
+const ClienteSeguimientoPanel = ({ cliente, salud, actividades = [], historialLead = [], esLector, faltaSQL, onGuardar, onBorrar, onClose, onVerFicha }) => {
+  const [tipo, setTipo] = useState('llamada');
+  const [resultado, setResultado] = useState('neutro');
+  const [resumen, setResumen] = useState('');
+  const [paso, setPaso] = useState('');
+  const [fecha, setFecha] = useState('');
+  const [guardando, setGuardando] = useState(false);
+  if (!cliente) return null;
+  const est = salud ? ESTADOS_SALUD[salud.estado] : null;
+  const tel = String(cliente.telefono || '').replace(/[^\d+]/g, '');
+  const wa = enlaceWhatsApp(cliente.telefono);
+  const guardar = async () => {
+    if (!resumen.trim() && resultado !== 'sin_respuesta') { alert('Escribe en una línea qué se ha hablado.'); return; }
+    setGuardando(true);
+    const ok = await onGuardar({ tipo, resultado, resumen: resumen.trim() || 'No contesta', proximo_paso: paso.trim() || null, proxima_fecha: fecha || null });
+    setGuardando(false);
+    if (ok) { setResumen(''); setPaso(''); setFecha(''); setResultado('neutro'); }
+  };
+  const historial = [
+    ...actividades.map(a => ({ ...a, de: 'cliente' })),
+    ...historialLead.filter(a => a.tipo !== 'cambio_estado').map(a => ({ ...a, de: 'lead' })),
+  ].sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
+  const chip = (on) => `px-2.5 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1 ${on ? 'border-orange-500 bg-orange-50 text-orange-800' : 'border-neutral-200 bg-white text-neutral-700'}`;
+  const dato = (t, v) => <div className="p-2 rounded-xl bg-white border border-neutral-200"><p className="text-[11px] text-neutral-600">{t}</p><p className="font-bold text-neutral-900 text-sm">{v}</p></div>;
+  return (
+    <Modal title={`Seguimiento · ${cliente.nombre}`} onClose={onClose} size="max-w-2xl">
+      <div className="space-y-4 max-h-[78vh] overflow-y-auto pr-1" data-rf-no>
+        {salud && (
+          <div className={`p-3 rounded-2xl border ${est?.color || ''}`}>
+            <p className="font-bold">{est?.emoji} {est?.label} · {salud.motivo}</p>
+            {salud.accion && <p className="text-sm mt-0.5">→ {salud.accion}{salud.accionFecha ? ` (${formatDate(salud.accionFecha)})` : ''}</p>}
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-1.5 mt-2">
+              {dato('Pide cada', salud.cada ? fmtDiasSalud(salud.cada) : '—')}
+              {dato('Sin pedir', salud.diasSinPedir != null ? fmtDiasSalud(salud.diasSinPedir) : '—')}
+              {dato('Últimos 90 días', formatCurrency(salud.ventas90))}
+              {dato('Tendencia 8 sem.', salud.tendencia == null ? '—' : `${salud.tendencia > 0 ? '+' : ''}${Math.round(salud.tendencia * 100)} %`)}
+            </div>
+          </div>
+        )}
+        <div className="flex flex-wrap gap-1.5">
+          {tel && <a href={`tel:${tel}`} className={chip(false)}><Phone size={13} /> Llamar</a>}
+          {wa && <a href={wa} target="_blank" rel="noopener noreferrer" className={chip(false)}>💬 WhatsApp</a>}
+          {(cliente.direccion || cliente.codigo_postal) && <a href={enlaceIr({ direccion: cliente.direccion, codigo_postal: cliente.codigo_postal })} target="_blank" rel="noopener noreferrer" className={chip(false)}><Navigation size={13} /> Ir</a>}
+          {onVerFicha && <button onClick={onVerFicha} className={chip(false)}><Edit2 size={13} /> Ficha del cliente</button>}
+        </div>
+        {faltaSQL ? (
+          <p className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-sm font-semibold text-amber-800">⚠️ Para apuntar gestiones de clientes ejecuta el SQL V144 (ROOTFLOW-SQL-V144-CLIENTE-ACTIVIDADES.sql) en Supabase.</p>
+        ) : !esLector && (
+          <div className="p-3 rounded-2xl border-2 border-orange-200 bg-orange-50/40 space-y-2">
+            <p className="text-xs font-bold uppercase tracking-wide text-neutral-600">Apuntar gestión</p>
+            <div className="flex flex-wrap gap-1.5">{TIPOS_GESTION_CLIENTE.map(([k, e, t]) => <button key={k} onClick={() => setTipo(k)} className={chip(tipo === k)}>{e} {t}</button>)}</div>
+            <div className="flex flex-wrap gap-1.5">{RESULTADOS_GESTION.map(([k, e, t]) => <button key={k} onClick={() => setResultado(k)} className={chip(resultado === k)}>{e} {t}</button>)}</div>
+            <textarea value={resumen} onChange={e => setResumen(e.target.value)} rows={2} placeholder="Qué se ha hablado (puedes dictarlo con el micro del teclado)" className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm bg-white" />
+            <input value={paso} onChange={e => setPaso(e.target.value)} placeholder="Próximo paso (p. ej. pasarle tarifa nueva)" className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm bg-white" />
+            <div className="flex flex-wrap gap-1.5 items-center">
+              <span className="text-xs font-semibold text-neutral-700">Volver a hablar:</span>
+              {PLAZOS_SEGUIMIENTO.map(([t, n]) => <button key={n} onClick={() => setFecha(fechaDentroDe(n))} className={chipProsp(fecha === fechaDentroDe(n))}>{t}</button>)}
+              <button onClick={() => setFecha('')} className={chipProsp(!fecha)}>Sin fecha</button>
+              <input type="date" value={fecha} onChange={e => setFecha(e.target.value)} className="px-2 py-1 rounded-lg border border-neutral-300 text-xs bg-white" />
+            </div>
+            <Button className="w-full" onClick={guardar} disabled={guardando}>{guardando ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} Guardar gestión</Button>
+          </div>
+        )}
+        <div>
+          <p className="text-xs font-bold uppercase tracking-wide text-neutral-600 mb-1.5">Historial ({historial.length})</p>
+          {!historial.length && <p className="text-sm text-neutral-600">Todavía no hay gestiones apuntadas.</p>}
+          <div className="space-y-1.5">
+            {historial.map(a => {
+              const t = TIPOS_GESTION_CLIENTE.find(x => x[0] === a.tipo);
+              const r = RESULTADOS_GESTION.find(x => x[0] === a.resultado);
+              return (
+                <div key={`${a.de}${a.id}`} className="p-2.5 rounded-xl bg-white border border-neutral-200 text-sm">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-neutral-800">{t ? `${t[1]} ${t[2]}` : a.tipo}{r ? ` · ${r[1]} ${r[2]}` : ''}{a.de === 'lead' ? ' · (cuando era lead)' : ''}</span>
+                    <span className="text-xs text-neutral-600 whitespace-nowrap">{formatDate(a.fecha)}{a.hecho_por ? ` · ${a.hecho_por}` : ''}</span>
+                  </div>
+                  {a.resumen && <p className="text-xs text-neutral-700 mt-0.5 whitespace-pre-line">{a.resumen}</p>}
+                  <div className="flex items-center justify-between gap-2">
+                    {a.proxima_fecha ? <p className="text-xs text-amber-700 mt-0.5">📅 {a.proximo_paso ? `${a.proximo_paso} · ` : ''}{formatDate(a.proxima_fecha)}</p> : <span />}
+                    {!esLector && a.de === 'cliente' && onBorrar && <button onClick={() => onBorrar(a)} className="text-[11px] text-neutral-500 hover:text-red-600">Borrar</button>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </Modal>
+  );
+};
+
 // Alta o edición de un local (con «Buscar la dirección» en CartoCiudad)
 const LocalProspeccionForm = ({ local, onGuardar, onCancelar }) => {
   const nuevo = !local?.id;
@@ -1733,6 +1831,7 @@ const MainApp = () => {
   const [docFiltroCat, setDocFiltroCat] = useState(null);
   // V40 - Lead en seguimiento (panel abierto)
   const [leadSeguimiento, setLeadSeguimiento] = useState(null);
+  const [clienteSeguimiento, setClienteSeguimiento] = useState(null); // V144: panel de seguimiento de un cliente (salud + gestiones)
   const [docSearch, setDocSearch] = useState('');
   const [calendarioVista, setCalendarioVista] = useState('mes'); // 'mes' | 'semana'
   const [calendarioSocioFiltro, setCalendarioSocioFiltro] = useState(null); // null = todos
@@ -2605,6 +2704,7 @@ const MainApp = () => {
   const { data: recibosTpvData, refetch: refetchRecibosTpv } = useRealtime('recibos_tpv');
   // V40 - Seguimiento de leads
   const { data: leadActividadesData, refetch: refetchLeadActividades } = useRealtime('lead_actividades');
+  const { data: clienteActividadesData, setData: setClienteActividades, error: errorClienteActividades, refetch: refetchClienteActividades } = useRealtime('cliente_actividades'); // V144: seguimiento de clientes
   // V42 - Eventos personalizados de calendario
   const { data: eventosCalData, refetch: refetchEventosCal } = useRealtime('eventos_calendario');
   // V44 - Movimientos de lotes entre racks (germinación → crecimiento)
@@ -2748,6 +2848,8 @@ const MainApp = () => {
   const recibosTpv = recibosTpvData || [];
   // V40 - Seguimiento de leads
   const leadActividades = leadActividadesData || [];
+  const clienteActividades = clienteActividadesData || []; // V144
+  const faltaSQLClienteAct = !!errorClienteActividades && (errorClienteActividades.code === '42P01' || errorClienteActividades.code === 'PGRST205' || /does not exist|schema cache|Could not find the table/i.test(errorClienteActividades.message || '')); // V144
   // V42 - Eventos personalizados de calendario
   const eventosCal = eventosCalData || [];
   // V44 - Movimientos de lotes (traslados germinación → crecimiento)
@@ -4416,7 +4518,7 @@ const MainApp = () => {
   const prospVisitas = prospVisitasData || [];
   const faltaTablaProsp = (e) => !!e && (e.code === '42P01' || e.code === 'PGRST205' || /does not exist|schema cache|Could not find the table/i.test(e.message || ''));
   const prospFaltaSQL = faltaTablaProsp(prospErrorLocales) || faltaTablaProsp(prospErrorVisitas);
-  const [prospTab, setProspTab] = useState('mapa'); // mapa | lista | zonas | seguimiento
+  const [prospTab, setProspTab] = useState('hoy'); // V144: hoy (por defecto) | mapa | lista | zonas | seguimiento
   const [prospVer, setProspVerEstado] = useState(() => { try { return localStorage.getItem('rf_prosp_ver') || 'visitados'; } catch { return 'visitados'; } });
   const [prospEstados, setProspEstados] = useState([]); // dentro del switch, solo estos estados (vacío = todos)
   const setProspVer = (v) => { setProspVerEstado(v); setProspEstados([]); try { localStorage.setItem('rf_prosp_ver', v); } catch { /* sin almacenamiento */ } };
@@ -4513,7 +4615,6 @@ const MainApp = () => {
       sinFecha: prospLocales.filter(l => ['interesado', 'volver'].includes(estadoLocalProsp(l)) && !l.proxima_accion).sort((a, b) => (b.prioridad || 0) - (a.prioridad || 0)),
     };
   }, [prospLocales]);
-  const prospHoyToca = prospVisto && !prospCargando && !prospFaltaSQL ? prospSeguimiento.hoyToca.length : prospBadge;
   const prospLocalSel = prospSel != null ? prospPorId.get(prospSel) || null : null;
   const prospKm = (l) => (prospPos && l && l.lat != null ? distanciaKm(prospPos, { lat: Number(l.lat), lng: Number(l.lng) }) : null);
   const prospOrdenados = useMemo(() => {
@@ -4541,6 +4642,11 @@ const MainApp = () => {
       && !(x.convertido_cliente_id && (conCliente.has(x.convertido_cliente_id) || cliIds.has(x.convertido_cliente_id))));
     return { clientes: cli, leads: led };
   }, [prospActiva, prospLocales, clientes, leads]);
+
+  // V144: salud de cada cliente (riesgo de baja) y agenda «Hoy» de Nico: leads, locales y clientes en una sola lista
+  const saludCli = useMemo(() => saludClientes({ clientes, pedidos, actividades: clienteActividades, hoy: hoyLocalISO() }), [clientes, pedidos, clienteActividades]);
+  const agendaHoy = useMemo(() => (prospActiva ? agendaComercial({ locales: prospLocales, leads, leadActividades, salud: saludCli, clientes, hoy: hoyLocalISO() }) : null), [prospActiva, prospLocales, leads, leadActividades, saludCli, clientes]);
+  const prospHoyToca = prospVisto && !prospCargando && !prospFaltaSQL ? (agendaHoy ? agendaHoy.cuenta.hoy : prospSeguimiento.hoyToca.length) : prospBadge;
 
   // Sigue mi posición (punto azul); al salir de la sección se apaga (gasta batería)
   const prospSeguirPosicion = () => {
@@ -4746,6 +4852,8 @@ const MainApp = () => {
     const { data: l2 } = await supabase.from('prospeccion_locales').select('*').eq('id', local.id).maybeSingle();
     if (l2) prospParchear(setProspLocales, [l2]);
     if (local.lead_id) await prospAnotarEnLead(local.lead_id, v);
+    // V144: «Interesado» en un local sin lead → el lead se crea solo (con esta visita y las anteriores en su seguimiento)
+    else if (datos.resultado === 'interesado' && !local.cliente_id) await prospCrearLead({ ...(l2 || local), contacto: (l2 || local).contacto || datos.contacto || null }, [v]);
     return true;
   };
   const prospBorrarVisita = async (v) => {
@@ -4830,7 +4938,7 @@ const MainApp = () => {
 
   // Pasar a leads: crea el lead con lo que se sabe y copia las visitas a su seguimiento
   const ESTADO_LEAD_DE_LOCAL = { pendiente: 'nuevo', visitado: 'contactado', volver: 'contactado', interesado: 'interesado', no_interesa: 'perdido', cliente: 'ganado', descartado: 'perdido' };
-  const prospCrearLead = async (local) => {
+  const prospCrearLead = async (local, nuevasVisitas = []) => { // V144: nuevasVisitas = la que se acaba de guardar (aún no está en prospVisitasDe)
     if (esLector || local.lead_id) return;
     const tipo = tipoClienteDeLocal(local.tipo);
     const { data: lead, error } = await supabase.from('leads').insert({
@@ -4842,7 +4950,8 @@ const MainApp = () => {
     }).select().single();
     if (error) { alert('❌ No se ha podido crear el lead: ' + error.message); return; }
     await prospActualizarLocal(local.id, { lead_id: lead.id });
-    const previas = (prospVisitasDe[local.id] || []).slice().reverse();
+    const yaVistas = new Set((prospVisitasDe[local.id] || []).map(v => v.id));
+    const previas = [...nuevasVisitas.filter(v => v && !yaVistas.has(v.id)), ...(prospVisitasDe[local.id] || [])].sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)));
     if (previas.length) {
       const { error: e2 } = await supabase.from('lead_actividades').insert(previas.map(v => ({
         lead_id: lead.id, tipo: v.resultado === 'nota' ? 'nota' : 'visita', fecha: v.fecha,
@@ -4853,6 +4962,38 @@ const MainApp = () => {
     }
     refetchLeads();
     refetchLeadActividades();
+  };
+
+  // V144: guardar un lead y tenerlo también en el mapa de Prospección (un lead nuevo con dirección o CP crea su local;
+  // si ya tenía local sin dirección, se la pone). Así Nico lo ve en «Hoy», en el mapa y en la ruta sin pasos de más.
+  const guardarLeadConMapa = async (form, id) => {
+    const leadId = await handleSave('leads', form, id);
+    if (!leadId || esLector) return leadId;
+    const lid = Number(leadId) || leadId;
+    const tieneSitio = String(form.direccion || '').trim() || cpValido(form.codigo_postal);
+    if (!tieneSitio || !TIPOS_CLIENTE_RESTAURANTES.includes(form.tipo) && !form.direccion) return leadId;
+    try {
+      const { data: ya } = await supabase.from('prospeccion_locales').select('id, direccion, lat').eq('lead_id', lid).limit(1);
+      if (ya && ya.length) {
+        const l = ya[0];
+        if (!l.direccion && String(form.direccion || '').trim()) {
+          const { data: act } = await supabase.from('prospeccion_locales').update({ direccion: String(form.direccion).trim(), codigo_postal: cpValido(form.codigo_postal) || null, lat: null, lng: null, geo_precision: null, geo_intentado_at: null }).eq('id', l.id).select().single();
+          if (act) { prospParchear(setProspLocales, [act]); prospSituar([act]); }
+        }
+        return leadId;
+      }
+      const fila = prospFilaNueva({
+        nombre: form.nombre || form.empresa, direccion: form.direccion, codigo_postal: form.codigo_postal, municipio: form.ciudad || 'Madrid',
+        telefono: form.telefono, email: form.email, contacto: form.contacto, tipo: tipoClienteConfig[form.tipo]?.label?.replace(/\s*\(.*\)$/, '') || form.tipo,
+        notas: form.notas, estado: form.convertido_cliente_id ? 'cliente' : estadoDesdeLead(form), lead_id: lid, cliente_id: form.convertido_cliente_id || null, origen: 'crm',
+      });
+      let { data, error } = await supabase.from('prospeccion_locales').insert(fila).select().single();
+      if (error && error.code === '23505') ({ data, error } = await supabase.from('prospeccion_locales').insert({ ...fila, clave: `${fila.clave}#lead${lid}` }).select().single());
+      if (error) { if (!faltaTablaProsp(error)) console.warn('Lead sin local en el mapa:', error.message); return leadId; }
+      prospParchear(setProspLocales, [data], 'INSERT');
+      prospSituar([data]);
+    } catch (e) { console.warn('Lead sin local en el mapa:', e?.message); }
+    return leadId;
   };
 
   // Hacer cliente: abre la ficha de cliente rellena; al guardarla se enlaza el local, se apunta la visita y el lead pasa a ganado
@@ -4941,6 +5082,130 @@ const MainApp = () => {
     );
   };
 
+  // V144: en «Hoy», si el navegador ya tiene permiso de ubicación, la posición se activa sola (distancias y «cerca de ti»)
+  useEffect(() => {
+    if (activeSection !== 'prospeccion' || prospTab !== 'hoy' || prospPos || prospGpsRef.current != null || !navigator.permissions?.query) return;
+    let vivo = true;
+    navigator.permissions.query({ name: 'geolocation' }).then(p => { if (vivo && p.state === 'granted') prospSeguirPosicion(); }).catch(() => {});
+    return () => { vivo = false; };
+  }, [activeSection, prospTab]);
+
+  // V144: gestiones de clientes (llamada, WhatsApp, visita…) con su próximo paso
+  const guardarGestionCliente = async (clienteId, d) => {
+    if (esLector) return false;
+    const { error } = await supabase.from('cliente_actividades').insert({ cliente_id: clienteId, ...d, fecha: new Date().toISOString(), hecho_por: prospQuien() });
+    if (error) { alert(error.code === '42P01' || error.code === 'PGRST205' ? '⚠️ Falta la tabla de seguimiento de clientes: ejecuta el SQL V144 en Supabase.' : '❌ No se ha guardado la gestión: ' + error.message); return false; }
+    refetchClienteActividades();
+    return true;
+  };
+  const borrarGestionCliente = async (a) => {
+    if (esLector || !window.confirm('¿Borrar esta gestión? (solo si se apuntó por error; queda en el historial de cambios)')) return;
+    const { error } = await supabase.from('cliente_actividades').delete().eq('id', a.id);
+    if (error) { alert('❌ ' + error.message); return; }
+    refetchClienteActividades();
+  };
+
+  // V144: pestaña «Hoy» de Prospección: todo lo que toca (clientes en riesgo, seguimientos de leads, locales a los que
+  // volver) en una lista, con llamar, WhatsApp, ir en moto y apuntar a un toque. Lógica en src/agendaComercial.js.
+  const agendaAbrir = (i) => {
+    if (i.origen === 'cliente') { const c = clientes.find(x => x.id === i.cliente_id); if (c) setClienteSeguimiento(c); return; }
+    if (i.local_id != null) { const l = prospPorId.get(i.local_id); if (l) { prospAbrir(l, false); return; } }
+    if (i.lead_id != null) { const ld = leads.find(x => x.id === i.lead_id); if (ld) setLeadSeguimiento(ld); }
+  };
+  const tarjetaAgenda = (i) => {
+    const tel = String(i.telefono || '').replace(/[^\d+]/g, '');
+    const wa = enlaceWhatsApp(i.telefono);
+    const ir = enlaceIr(i);
+    const km = prospPos && i.punto ? distanciaKm(prospPos, i.punto) : null;
+    const salud = i.origen === 'cliente' ? ESTADOS_SALUD[i.estado] : null;
+    const etiqueta = i.origen === 'cliente' ? `${salud?.emoji || '🤝'} Cliente · ${salud?.label || ''}` : i.origen === 'lead' ? `🎯 Lead · ${estadoLeadConfig[i.estado]?.label || i.estado}` : `📍 ${ESTADOS_PROSPECCION[i.estado]?.label || 'Local'}`;
+    const color = i.origen === 'cliente' ? 'bg-red-50 text-red-800 border-red-200' : i.origen === 'lead' ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-sky-50 text-sky-800 border-sky-200';
+    const boton = 'whitespace-nowrap flex-1 min-w-[64px] px-2 py-2 rounded-xl border border-neutral-200 bg-white hover:bg-neutral-50 text-xs font-bold text-neutral-800 flex items-center justify-center gap-1';
+    return (
+      <div key={i.k} className={`p-3 rounded-2xl border bg-white ${prospSel != null && prospSel === i.local_id ? 'border-orange-400' : 'border-neutral-200'}`}>
+        <button onClick={() => agendaAbrir(i)} className="w-full text-left">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <p className="font-bold text-neutral-900 truncate">{(i.prioridad || 0) > 0 && i.origen !== 'cliente' && <span className="text-amber-500 mr-1">{'★'.repeat(Math.min(3, i.prioridad))}</span>}{i.nombre}</p>
+              <p className={`text-xs font-semibold ${i.atraso || i.origen === 'cliente' ? 'text-red-700' : 'text-neutral-700'}`}>{i.motivo}</p>
+              {i.accion && <p className="text-xs text-neutral-800 mt-0.5">→ {i.accion}</p>}
+              <p className="text-[11px] text-neutral-600 mt-0.5 truncate">{[i.direccion, i.ultimoContacto ? `último contacto ${haceCuanto(i.ultimoContacto)}` : 'sin contacto apuntado'].filter(Boolean).join(' · ')}</p>
+            </div>
+            <div className="text-right shrink-0">
+              <span className={`inline-block px-2 py-0.5 rounded-full border text-[11px] font-bold ${color}`}>{etiqueta}</span>
+              {km != null && <p className="text-[11px] font-semibold text-blue-700 mt-0.5">{textoDistancia(km)}</p>}
+            </div>
+          </div>
+        </button>
+        <div className="flex flex-wrap gap-1.5 mt-2">
+          {tel && <a href={`tel:${tel}`} className={boton}><Phone size={13} /> Llamar</a>}
+          {wa && <a href={wa} target="_blank" rel="noopener noreferrer" className={boton}>💬 WhatsApp</a>}
+          {ir && <a href={ir} target="_blank" rel="noopener noreferrer" className={boton}><Navigation size={13} /> Ir</a>}
+          {!esLector && <button onClick={() => agendaAbrir(i)} className={`${boton} !bg-orange-500 !border-orange-500 !text-white`}><Edit2 size={13} /> Apuntar</button>}
+          {i.origen === 'lead' && i.local_id != null && <button onClick={() => { const ld = leads.find(x => x.id === i.lead_id); if (ld) setLeadSeguimiento(ld); }} className={boton}>🎯 Lead</button>}
+        </div>
+      </div>
+    );
+  };
+  const renderAgendaHoy = () => {
+    const a = agendaHoy;
+    if (!a) return <p className="text-sm text-neutral-600"><Loader2 size={14} className="inline animate-spin mr-1" /> Preparando la agenda…</p>;
+    const conPunto = a.hoy.filter(i => i.punto);
+    const rutaHoy = () => {
+      const origen = prospPos || conPunto[0]?.punto;
+      const orden = ordenarRuta(origen, conPunto.map(i => ({ ...i, lat: i.punto.lat, lng: i.punto.lng })));
+      const url = rutaMoto(prospPos, orden);
+      if (url) window.open(url, '_blank', 'noopener');
+    };
+    const cercanos = prospPos ? masCercanos(prospLocales.filter(l => estadoLocalProsp(l) === 'pendiente' && l.lat != null), prospPos, 6) : [];
+    const kpi = (n, t, cls) => <div className={`p-3 rounded-2xl border ${cls}`}><p className="text-2xl font-black">{n}</p><p className="text-xs font-semibold">{t}</p></div>;
+    return (
+      <div className="space-y-4" data-rf-no>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+          {kpi(a.cuenta.hoy, 'toca hoy o atrasado', 'border-red-200 bg-red-50 text-red-800')}
+          {kpi(a.cuenta.semana, 'en los próximos 7 días', 'border-amber-200 bg-amber-50 text-amber-800')}
+          {kpi(a.cuenta.sinFecha, 'abiertos sin próximo paso', 'border-orange-200 bg-orange-50 text-orange-800')}
+          {kpi(saludCli.resumen.riesgo + saludCli.resumen.vigilar, 'clientes en riesgo o a vigilar', 'border-rose-200 bg-rose-50 text-rose-800')}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant={prospPos ? 'primary' : 'secondary'} onClick={prospSeguirPosicion}><LocateFixed size={15} /> {prospPos ? 'Posición activa' : 'Mi posición'}</Button>
+          {conPunto.length > 0 && <Button size="sm" variant="secondary" onClick={rutaHoy}>🏍️ Ruta en moto ({Math.min(10, conPunto.length)})</Button>}
+          {!esLector && <Button size="sm" variant="secondary" onClick={() => { setEditingItem(null); setShowModal('lead'); }}><Plus size={15} /> Lead</Button>}
+          {!esLector && prospPos && <Button size="sm" variant="secondary" onClick={prospNuevoAqui}><MapPinned size={15} /> Estoy en un local nuevo</Button>}
+        </div>
+
+        <div className="space-y-2">
+          <p className="text-xs font-bold uppercase tracking-wide text-red-700">🔴 Toca hoy ({a.hoy.length})</p>
+          {a.hoy.length ? a.hoy.map(tarjetaAgenda) : <p className="text-sm text-green-700 font-semibold">✅ Nada atrasado. Aprovecha para visitar locales nuevos cerca de ti.</p>}
+        </div>
+        {cercanos.length > 0 && (
+          <div className="space-y-1.5">
+            <p className="text-xs font-bold uppercase tracking-wide text-blue-700">📍 Sin visitar cerca de ti</p>
+            {cercanos.map(x => filaLocalProsp(x.local || x))}
+          </div>
+        )}
+        {a.semana.length > 0 && (
+          <div className="space-y-2">
+            <p className="text-xs font-bold uppercase tracking-wide text-amber-700">🟡 Esta semana ({a.semana.length})</p>
+            {a.semana.map(tarjetaAgenda)}
+          </div>
+        )}
+        {a.sinFecha.length > 0 && (
+          <details className="rounded-2xl border border-orange-200 bg-orange-50/40">
+            <summary className="px-3 py-2 text-sm font-bold text-orange-800 cursor-pointer">⚠️ Abiertos sin próximo paso ({a.sinFecha.length}): ponles fecha para no perderlos</summary>
+            <div className="p-2 space-y-2">{a.sinFecha.map(tarjetaAgenda)}</div>
+          </details>
+        )}
+        {a.nuevos.length > 0 && (
+          <details className="rounded-2xl border border-neutral-200 bg-white">
+            <summary className="px-3 py-2 text-sm font-bold text-neutral-800 cursor-pointer">🆕 Leads sin ninguna gestión ({a.nuevos.length})</summary>
+            <div className="p-2 space-y-2">{a.nuevos.map(tarjetaAgenda)}</div>
+          </details>
+        )}
+      </div>
+    );
+  };
+
   const renderProspeccion = () => {
     if (prospFaltaSQL) return (
       <div className="space-y-4">
@@ -4955,7 +5220,7 @@ const MainApp = () => {
     const importaciones = Object.entries(prospLocales.reduce((m, l) => { if (l.importacion) m[l.importacion] = (m[l.importacion] || 0) + 1; return m; }, {}));
     const cercanos = prospTab === 'mapa' && prospPos ? masCercanos(prospFiltrados.filter(l => estadoLocalProsp(l) === 'pendiente'), prospPos, 8) : [];
     const pendientesCRM = prospCRM.clientes.length + prospCRM.leads.length;
-    const tabs = [['mapa', '🗺️ Mapa'], ['lista', '📋 Lista'], ['zonas', '📍 Zonas'], ['seguimiento', `📅 Seguimiento${prospSeguimiento.hoyToca.length ? ` (${prospSeguimiento.hoyToca.length})` : ''}`]];
+    const tabs = [['hoy', `⚡ Hoy${agendaHoy?.cuenta.hoy ? ` (${agendaHoy.cuenta.hoy})` : ''}`], ['mapa', '🗺️ Mapa'], ['lista', '📋 Lista'], ['zonas', '📍 Zonas'], ['seguimiento', '📈 Actividad']]; // V144: «Hoy» junta leads, locales y clientes
     const ficha = local && (
       <FichaLocalProspeccion
         key={local.id}
@@ -5028,7 +5293,7 @@ const MainApp = () => {
 
         {c.total > 0 && (
           <>
-            <div className="flex flex-wrap items-center gap-2" data-rf-no>
+            <div className={`${prospTab === 'hoy' ? 'hidden' : 'flex'} flex-wrap items-center gap-2`} data-rf-no>{/* V144: en «Hoy» no hacen falta los filtros del mapa */}
               <div className="inline-flex rounded-xl border border-neutral-300 bg-white p-0.5">
                 {[['visitados', `Visitados · ${c.visitados.toLocaleString('es-ES')}`], ['pendientes', `Sin visitar · ${(c.porEstado.pendiente || 0).toLocaleString('es-ES')}`], ['todos', 'Todos']].map(([k, t]) => (
                   <button key={k} onClick={() => setProspVer(k)} className={`px-3 py-1.5 rounded-lg text-sm font-semibold whitespace-nowrap ${prospVer === k ? 'bg-orange-500 text-white' : 'text-neutral-700 hover:bg-neutral-100'}`}>{t}</button>
@@ -5051,7 +5316,7 @@ const MainApp = () => {
                 )}
               </div>
             </div>
-            {(estadosSwitch.length > 0 || c.sinPunto > 0) && (
+            {prospTab !== 'hoy' && (estadosSwitch.length > 0 || c.sinPunto > 0) && (
               <div className={`${prospFiltrosMovil ? 'flex' : 'hidden'} md:flex flex-wrap items-center gap-1.5`} data-rf-no>
                 {estadosSwitch.map(k => {
                   const e = ESTADOS_PROSPECCION[k];
@@ -5157,6 +5422,7 @@ const MainApp = () => {
                   </div>
                 )}
 
+                {prospTab === 'hoy' && renderAgendaHoy()}{/* V144 */}
                 {prospTab === 'seguimiento' && (() => {
                   const hace14 = fechaDentroDe(-13);
                   const recientes = prospVisitas.filter(v => new Date(v.fecha) >= new Date(hace14 + 'T00:00:00'));
@@ -5390,6 +5656,17 @@ const MainApp = () => {
       titulo: `Caja: el saldo bajará a ${formatCurrency(tesoreria.min30)}`,
       mensaje: `En los próximos 30 días (mínimo fijado: ${formatCurrency(tesoreria.umbral)}). Mira Tesorería.`,
       icono: Euro, color: 'bg-red-500', accion: () => setActiveSection('tesoreria'),
+    });
+
+    // V144: clientes en riesgo de baja o con un seguimiento que toca hoy
+    saludCli.avisos.forEach(x => {
+      const c = clientes.find(k => k.id === x.cliente_id);
+      alertasList.push({
+        id: `salud-${x.cliente_id}`, tipo: 'cliente', prioridad: x.porQue === 'riesgo' ? 'alta' : 'media',
+        titulo: x.porQue === 'riesgo' ? `Cliente en riesgo: ${x.nombre}` : `Seguimiento hoy: ${x.nombre}`,
+        mensaje: `${x.motivo}. ${x.accion || ''}`.trim(), icono: Users, color: x.porQue === 'riesgo' ? 'bg-red-500' : 'bg-amber-500',
+        accion: () => { if (c) setClienteSeguimiento(c); },
+      });
     });
 
     // 2. Pedidos pendientes de entrega hoy o atrasados
@@ -5628,7 +5905,7 @@ const MainApp = () => {
     // Ordenar por prioridad
     const prioridadOrden = { critica: 0, alta: 1, media: 2, baja: 3 };
     return alertasList.sort((a, b) => prioridadOrden[a.prioridad] - prioridadOrden[b.prioridad]);
-  }, [productos, pedidos, facturas, lotes, tareas, clientes, condiciones, comprasParticulares, tesoreria]); // V107: + tesoreria
+  }, [productos, pedidos, facturas, lotes, tareas, clientes, condiciones, comprasParticulares, tesoreria, saludCli]); // V107: + tesoreria · V144: + salud de clientes
 
   const alertasNoLeidas = alertas.length;
   const alertasCriticas = alertas.filter(a => a.prioridad === 'critica').length;
@@ -14733,6 +15010,46 @@ ${pedidoLinea ? `^FO260,258
       </div>
     );
   };
+  // V144: salud de los clientes (cada cuánto pide, cuánto lleva sin pedir, si compra menos) con su próxima acción
+  const renderSaludClientes = () => {
+    const lista = saludCli.lista.filter(x => x.estado !== 'inactivo' && (lineaFiltro === 'todas' || enLineaFiltro(x.cliente_id)));
+    if (!lista.length) return null;
+    const r = saludCli.resumen;
+    return (
+      <Card className="p-4" data-rf-abierto>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <h3 className="font-bold text-neutral-900">🩺 Salud de los clientes</h3>
+          <div className="flex flex-wrap gap-1.5 text-xs font-semibold">
+            {['riesgo', 'vigilar', 'perdido', 'nuevo', 'sin_pedidos', 'sano'].filter(k => r[k]).map(k => <span key={k} className={`px-2 py-0.5 rounded-full border ${ESTADOS_SALUD[k].color}`}>{ESTADOS_SALUD[k].emoji} {ESTADOS_SALUD[k].label} · {r[k]}</span>)}
+          </div>
+        </div>
+        {saludCli.ventasEnRiesgo > 0 && <p className="text-sm font-semibold text-red-700 mb-2">⚠️ Ventas en juego de los clientes en riesgo: ~{formatCurrency(saludCli.ventasEnRiesgo)}/mes</p>}
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead><tr className="text-left text-xs text-neutral-600 border-b border-neutral-200"><th className="py-2 pr-2">Cliente</th><th className="py-2 pr-2">Estado</th><th className="py-2 pr-2">Pide cada</th><th className="py-2 pr-2">Sin pedir</th><th className="py-2 pr-2 text-right">90 días</th><th className="py-2 pr-2">Qué toca</th><th className="py-2 text-right"></th></tr></thead>
+            <tbody>
+              {lista.map(x => {
+                const e = ESTADOS_SALUD[x.estado];
+                const c = clientes.find(k => k.id === x.cliente_id);
+                return (
+                  <tr key={x.cliente_id} className="border-b border-neutral-100">
+                    <td className="py-2 pr-2 font-semibold text-neutral-900">{x.nombre}</td>
+                    <td className="py-2 pr-2"><span className={`px-2 py-0.5 rounded-full border text-xs font-bold whitespace-nowrap ${e.color}`}>{e.emoji} {e.label}</span></td>
+                    <td className="py-2 pr-2">{x.cada ? fmtDiasSalud(x.cada) : '—'}</td>
+                    <td className="py-2 pr-2">{x.diasSinPedir != null ? fmtDiasSalud(x.diasSinPedir) : '—'}</td>
+                    <td className="py-2 pr-2 text-right">{formatCurrency(x.ventas90)}</td>
+                    <td className={`py-2 pr-2 text-xs ${x.aviso ? 'text-red-700 font-semibold' : 'text-neutral-700'}`}>{x.accion ? `${x.accion}${x.accionFecha ? ` · ${formatDate(x.accionFecha)}` : ''}` : x.motivo}</td>
+                    <td className="py-2 text-right"><Button size="sm" variant={x.aviso ? 'primary' : 'secondary'} onClick={() => c && setClienteSeguimiento(c)}><Phone size={14} /> Seguimiento</Button></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+    );
+  };
+
   const renderClientes = () => {
     // Aplicar filtros
     const clientesFiltrados = aplicarFiltros(
@@ -14914,6 +15231,7 @@ ${pedidoLinea ? `^FO260,258
             <Button onClick={() => { setEditingItem(null); setShowModal('cliente'); }}><Plus size={20} /> Nuevo</Button>
           </div>
         </div>
+        {renderSaludClientes()}{/* V144 */}
         <Card className="p-4"><div className="relative"><Search size={18} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-neutral-400" /><input type="text" placeholder="Buscar cliente..." value={searchTerm} onChange={e => setSearchTerm(e.target.value)} className="w-full pl-10 pr-4 py-2.5 rounded-xl border focus:ring-2 focus:ring-orange-500 outline-none" /></div></Card>
         
         {viewClientes === 'grid' && renderGridView()}
@@ -37469,10 +37787,16 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
 
       {/* Modals */}
       {showModal === 'cliente' && <Modal title={editingItem ? 'Editar Cliente' : 'Nuevo Cliente'} onClose={() => { setShowModal(null); setEditingItem(null); }}><ClienteForm cliente={editingItem} onSave={form => handleSave('clientes', (Array.isArray(form.descuentos_fechas) ? { ...form, descuentos_fechas: form.descuentos_fechas.filter(t => t && t.hasta && t.pct !== '' && t.pct !== null && t.pct !== undefined).map(t => ({ hasta: t.hasta, pct: parseFloat(t.pct) || 0 })) } : form), editingItem?.id)} onCancel={() => { setShowModal(null); setEditingItem(null); }} /></Modal>}
-      {showModal === 'lead' && <Modal title={editingItem ? 'Editar Lead' : 'Nuevo Lead'} onClose={() => { setShowModal(null); setEditingItem(null); }}><LeadForm lead={editingItem} onSave={form => handleSave('leads', form, editingItem?.id)} onCancel={() => { setShowModal(null); setEditingItem(null); }} /></Modal>}
+      {showModal === 'lead' && <Modal title={editingItem ? 'Editar Lead' : 'Nuevo Lead'} onClose={() => { setShowModal(null); setEditingItem(null); }}><LeadForm lead={editingItem} onSave={form => guardarLeadConMapa(form, editingItem?.id)} onCancel={() => { setShowModal(null); setEditingItem(null); }} /></Modal>}
       
       {/* Panel de seguimiento de lead (prospecting) */}
       {leadSeguimiento && <LeadSeguimientoPanel lead={leadSeguimiento} onClose={() => setLeadSeguimiento(null)} />}
+      {/* V144: seguimiento de un cliente (salud + gestiones) */}
+      {clienteSeguimiento && (() => {
+        const c = clientes.find(x => x.id === clienteSeguimiento.id) || clienteSeguimiento;
+        const ld = leads.find(x => x.convertido_cliente_id === c.id);
+        return <ClienteSeguimientoPanel cliente={c} salud={saludCli.porId[c.id]} actividades={clienteActividades.filter(a => a.cliente_id === c.id)} historialLead={ld ? leadActividades.filter(a => a.lead_id === ld.id) : []} esLector={esLector} faltaSQL={faltaSQLClienteAct} onGuardar={(d) => guardarGestionCliente(c.id, d)} onBorrar={borrarGestionCliente} onClose={() => setClienteSeguimiento(null)} onVerFicha={() => { setClienteSeguimiento(null); setEditingItem(c); setShowModal('cliente'); }} />;
+      })()}
       {/* V142: Prospección (importar el listado, alta/edición de un local y alta de cliente desde un local) */}
       {prospImportar && <Modal title="Importar listado de locales" onClose={() => setProspImportar(false)} size="max-w-4xl"><ImportadorProspeccion clavesExistentes={prospClaves} onImportar={prospImportarLocales} onCancelar={() => setProspImportar(false)} crm={{ pendientes: prospCRM.clientes.length + prospCRM.leads.length, traer: prospTraerCRM, trayendo: prospTrayendo }} /></Modal>}
       {prospEditar && <Modal title={prospEditar.id ? `Editar · ${prospEditar.nombre}` : 'Nuevo local'} onClose={() => setProspEditar(null)}><LocalProspeccionForm key={prospEditar.id || 'nuevo'} local={prospEditar} onGuardar={prospGuardarLocal} onCancelar={() => setProspEditar(null)} /></Modal>}
