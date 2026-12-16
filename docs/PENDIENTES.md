@@ -55,6 +55,7 @@ Revisado el 22-oct-2026 contra el código (V80), Supabase y Vercel. Ordenado por
 - ✅ SQL V142 ejecutado y V142 en producción (15-dic). Nico y Guzmán ya ven «Prospección»; la cuenta de Instinct la puede consultar.
 - Importar el Excel de los 5.000 bares y restaurantes (Prospección → Importar listado). Con el conector de Drive no se encuentra en la carpeta compartida: subirlo desde el ordenador. Se sitúan en el mapa solos con CartoCiudad: unos 15-20 minutos con el ERP abierto (se puede pausar y seguir otro día).
 - ✅ (16-dic) Importados 4.963 locales (censo M-30 + SABI) y situadas 14 fichas del CRM. Quedan 10 sin punto en el mapa.
+- ✅ (V145) Leads y Prospección unidos en «Captación» (una entrada del menú, pestañas, sin listas repetidas).
 - ✅ (V144) Salud de clientes, pestaña «⚡ Hoy» y leads ↔ prospección enlazados. ✅ SQL V144 ejecutado (16-dic). Falta que Nico lo use en la calle una semana y diga qué le sobra o le falta.
 - Sin dirección encontrada en el CRM (meterla a mano si se sabe): La Fábrica, GLH, Tacos La 28, AIME ostras, El Supertomate, My Basket, Agronatural, Persimons, Kike, Juan Oritz, The Cook.
 

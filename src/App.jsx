@@ -528,7 +528,7 @@ const ALERTAS_STOCK_ACTIVAS = false;
 // ==================== V105: USUARIOS, ROLES Y PERMISOS ====================
 // Secciones del menú (id = activeSection). «ajustes» siempre se ve (cada uno edita su perfil).
 const SECCIONES_ERP = [
-  ['dashboard', 'Dashboard'], ['calendario', 'Calendario'], ['leads', 'Leads'], ['prospeccion', 'Prospección'], ['muestras', 'Muestras'], ['clientes', 'Clientes'], // V142: prospección
+  ['dashboard', 'Dashboard'], ['calendario', 'Calendario'], ['leads', 'Leads (en Captación)'], ['prospeccion', 'Captación (prospección)'], ['muestras', 'Muestras'], ['clientes', 'Clientes'], // V142: prospección
   ['presupuestos', 'Presupuestos'], ['pedidos', 'Pedidos'], ['rutas', 'Rutas de reparto'], ['productos', 'Productos'], ['tarifas', 'Tarifas'],
   ['facturacion', 'Facturación'], ['tesoreria', 'Tesorería'], ['gastos', 'Gastos'], ['proveedores', 'Proveedores'], ['informes', 'Informes'], ['rentabilidad', 'Rentabilidad'],
   ['contabilidad', 'Contabilidad'], ['produccion', 'Producción'], ['planificacion', 'Planificación'], ['albaranes', 'Albaranes'],
@@ -861,7 +861,8 @@ const Modal = ({ title, children, onClose, size = "max-w-2xl" }) => (
 // V111: consejos de uso del ERP en la pantalla de carga (uno al azar, cambia cada 6 s si tarda)
 const CONSEJOS_ERP = [
   ['🎙️', 'Producción → Órdenes: escribe o dicta «sembrar 6 bandejas de rábano verde» o «pasar a luz el 113» y el ERP te dice en qué rack, balda y hueco va cada bandeja. No apunta nada hasta que pulsas «Confirmar y apuntar».'], // V143
-  ['🗺️', 'Comercial → Prospección: el mapa con los restaurantes de Madrid. Por defecto enseña los visitados; cambia a «Sin visitar» y pulsa «Ruta por los más cercanos» para salir a patear una zona.'], // V142
+  ['🎯', 'Comercial → Captación junta leads y prospección: «⚡ Hoy» es la lista de a quién ver o llamar, «🎯 Leads» el embudo y «🗺️ Mapa» los restaurantes de Madrid. Un local «Interesado» pasa solo a lead.'], // V145
+  ['🗺️', 'Comercial → Captación → Mapa: el mapa con los restaurantes de Madrid. Por defecto enseña los visitados; cambia a «Sin visitar» y pulsa «Ruta por los más cercanos» para salir a patear una zona.'], // V142
   ['🔒', 'Las escrituras, DNI y contratos de Documentos solo se abren con sesión: el enlace que se abre caduca en 1 hora, así que no sirve para compartirlos.'], // V140
   ['🏦', 'En Tesorería tienes arriba la barra del BBVA para sincronizar o subir el extracto, y en «Contabilizar el banco» la conciliación con la 572 mes a mes, los pagos sin factura y un Excel para la asesoría.'], // V137
   ['📌', 'En «Contabilizar el banco», elige la cuenta de un movimiento y pulsa 📌: el ERP recuerda la regla y los parecidos se proponen solos con esa cuenta.'], // V137
@@ -4518,7 +4519,9 @@ const MainApp = () => {
   const prospVisitas = prospVisitasData || [];
   const faltaTablaProsp = (e) => !!e && (e.code === '42P01' || e.code === 'PGRST205' || /does not exist|schema cache|Could not find the table/i.test(e.message || ''));
   const prospFaltaSQL = faltaTablaProsp(prospErrorLocales) || faltaTablaProsp(prospErrorVisitas);
-  const [prospTab, setProspTab] = useState('hoy'); // V144: hoy (por defecto) | mapa | lista | zonas | seguimiento
+  const [prospTab, setProspTab] = useState('hoy'); // V144: hoy (por defecto) | leads (V145) | mapa | lista | zonas | seguimiento
+  // V145: «Leads» ya no tiene entrada propia en el menú: cualquier enlace a 'leads' abre Captación en su pestaña.
+  useEffect(() => { if (activeSection === 'leads' && puedeVer('prospeccion')) { setProspTab('leads'); setActiveSection('prospeccion'); } }, [activeSection]); // eslint-disable-line react-hooks/exhaustive-deps
   const [prospVer, setProspVerEstado] = useState(() => { try { return localStorage.getItem('rf_prosp_ver') || 'visitados'; } catch { return 'visitados'; } });
   const [prospEstados, setProspEstados] = useState([]); // dentro del switch, solo estos estados (vacío = todos)
   const setProspVer = (v) => { setProspVerEstado(v); setProspEstados([]); try { localStorage.setItem('rf_prosp_ver', v); } catch { /* sin almacenamiento */ } };
@@ -5209,7 +5212,7 @@ const MainApp = () => {
   const renderProspeccion = () => {
     if (prospFaltaSQL) return (
       <div className="space-y-4">
-        <h1 className="text-3xl font-black text-neutral-900">Prospección</h1>
+        <h1 className="text-3xl font-black text-neutral-900">Captación</h1>
         <Card className="p-6 border-amber-300 bg-amber-50"><p className="font-bold text-amber-800">⚠️ Falta preparar la base de datos</p><p className="text-sm text-amber-800 mt-1">Ejecuta el SQL V142 (ROOTFLOW-SQL-V142-PROSPECCION.sql) en el SQL Editor de Supabase y recarga.</p></Card>
       </div>
     );
@@ -5220,7 +5223,10 @@ const MainApp = () => {
     const importaciones = Object.entries(prospLocales.reduce((m, l) => { if (l.importacion) m[l.importacion] = (m[l.importacion] || 0) + 1; return m; }, {}));
     const cercanos = prospTab === 'mapa' && prospPos ? masCercanos(prospFiltrados.filter(l => estadoLocalProsp(l) === 'pendiente'), prospPos, 8) : [];
     const pendientesCRM = prospCRM.clientes.length + prospCRM.leads.length;
-    const tabs = [['hoy', `⚡ Hoy${agendaHoy?.cuenta.hoy ? ` (${agendaHoy.cuenta.hoy})` : ''}`], ['mapa', '🗺️ Mapa'], ['lista', '📋 Lista'], ['zonas', '📍 Zonas'], ['seguimiento', '📈 Actividad']]; // V144: «Hoy» junta leads, locales y clientes
+    const leadsAbiertos = leads.filter(l => l.estado !== 'ganado' && l.estado !== 'perdido').length;
+    // V145: Captación = leads y prospección en una sola sección. «Hoy» junta leads, locales y clientes (V144); «Leads» es el embudo.
+    const tabs = [['hoy', `⚡ Hoy${agendaHoy?.cuenta.hoy ? ` (${agendaHoy.cuenta.hoy})` : ''}`], ...(puedeVer('leads') ? [['leads', `🎯 Leads${leadsAbiertos ? ` (${leadsAbiertos})` : ''}`]] : []), ['mapa', '🗺️ Mapa'], ['lista', '📋 Locales'], ['zonas', '📍 Zonas'], ['seguimiento', '📈 Actividad']];
+    const sinFiltrosMapa = prospTab === 'hoy' || prospTab === 'leads';
     const ficha = local && (
       <FichaLocalProspeccion
         key={local.id}
@@ -5247,7 +5253,7 @@ const MainApp = () => {
       <div className="space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h1 className="text-3xl font-black text-neutral-900">Prospección</h1>
+            <h1 className="text-3xl font-black text-neutral-900">Captación</h1>{/* V145: antes «Prospección» y «Leads» por separado */}
             <p className="text-neutral-600 font-medium">
               {prospCargando && !c.total ? 'Cargando el listado…' : `${c.total.toLocaleString('es-ES')} locales · ${c.visitados.toLocaleString('es-ES')} visitados (${c.total ? Math.round(c.visitados / c.total * 100) : 0} %) · ${(c.porEstado.interesado || 0)} interesados · ${(c.porEstado.cliente || 0)} clientes`}
             </p>
@@ -5293,7 +5299,7 @@ const MainApp = () => {
 
         {c.total > 0 && (
           <>
-            <div className={`${prospTab === 'hoy' ? 'hidden' : 'flex'} flex-wrap items-center gap-2`} data-rf-no>{/* V144: en «Hoy» no hacen falta los filtros del mapa */}
+            <div className={`${sinFiltrosMapa ? 'hidden' : 'flex'} flex-wrap items-center gap-2`} data-rf-no>{/* V144/V145: en «Hoy» y «Leads» no hacen falta los filtros del mapa */}
               <div className="inline-flex rounded-xl border border-neutral-300 bg-white p-0.5">
                 {[['visitados', `Visitados · ${c.visitados.toLocaleString('es-ES')}`], ['pendientes', `Sin visitar · ${(c.porEstado.pendiente || 0).toLocaleString('es-ES')}`], ['todos', 'Todos']].map(([k, t]) => (
                   <button key={k} onClick={() => setProspVer(k)} className={`px-3 py-1.5 rounded-lg text-sm font-semibold whitespace-nowrap ${prospVer === k ? 'bg-orange-500 text-white' : 'text-neutral-700 hover:bg-neutral-100'}`}>{t}</button>
@@ -5316,7 +5322,7 @@ const MainApp = () => {
                 )}
               </div>
             </div>
-            {prospTab !== 'hoy' && (estadosSwitch.length > 0 || c.sinPunto > 0) && (
+            {!sinFiltrosMapa && (estadosSwitch.length > 0 || c.sinPunto > 0) && (
               <div className={`${prospFiltrosMovil ? 'flex' : 'hidden'} md:flex flex-wrap items-center gap-1.5`} data-rf-no>
                 {estadosSwitch.map(k => {
                   const e = ESTADOS_PROSPECCION[k];
@@ -5423,6 +5429,7 @@ const MainApp = () => {
                 )}
 
                 {prospTab === 'hoy' && renderAgendaHoy()}{/* V144 */}
+                {prospTab === 'leads' && renderLeads(true)}{/* V145 */}
                 {prospTab === 'seguimiento' && (() => {
                   const hace14 = fechaDentroDe(-13);
                   const recientes = prospVisitas.filter(v => new Date(v.fecha) >= new Date(hace14 + 'T00:00:00'));
@@ -5452,8 +5459,8 @@ const MainApp = () => {
                         </div>
                       </div>
                       <div className="space-y-1.5" data-rf-no>
-                        <p className="text-xs font-bold uppercase tracking-wide text-red-700">🔴 Toca hoy (y atrasados)</p>
-                        {prospSeguimiento.hoyToca.length ? prospSeguimiento.hoyToca.map(l => filaLocalProsp(l, <p className="text-[11px] mt-0.5 text-red-700 font-semibold">{textoCuando(l.proxima_accion)}{l.proxima_accion_nota ? ` · ${l.proxima_accion_nota}` : ''}</p>)) : <p className="text-sm text-neutral-700">Nada pendiente para hoy. 👌</p>}
+                        {/* V145: la lista de «toca hoy» está en ⚡ Hoy (junto con leads y clientes); aquí solo el acceso */}
+                        {prospSeguimiento.hoyToca.length ? <button onClick={() => setProspTab('hoy')} className="w-full flex items-center justify-between gap-3 p-3 rounded-2xl border border-red-200 bg-red-50 text-left"><span className="text-sm font-bold text-red-800">🔴 {prospSeguimiento.hoyToca.length} local{prospSeguimiento.hoyToca.length !== 1 ? 'es' : ''} para hoy o atrasado{prospSeguimiento.hoyToca.length !== 1 ? 's' : ''}</span><span className="text-sm font-semibold text-red-700 whitespace-nowrap">Ver en ⚡ Hoy →</span></button> : <p className="text-sm text-neutral-700">Nada pendiente para hoy. 👌</p>}
                       </div>
                       {prospSeguimiento.proximos.length > 0 && (
                         <div className="space-y-1.5" data-rf-no>
@@ -15243,7 +15250,7 @@ ${pedidoLinea ? `^FO260,258
     );
   };
 
-  const renderLeads = () => {
+  const renderLeads = (embebido = false) => { // V145: embebido = pestaña «🎯 Leads» de Captación (sin título ni mapa propio)
     // Aplicar filtros
     let filtered = leads.filter(l => { 
       const matchesSearch = l.nombre?.toLowerCase().includes(searchTerm.toLowerCase()) || l.empresa?.toLowerCase().includes(searchTerm.toLowerCase()); 
@@ -15288,7 +15295,7 @@ ${pedidoLinea ? `^FO260,258
       }
     };
 
-    if (viewLeads === 'map') return (
+    if (viewLeads === 'map' && !embebido) return (
       <div className="space-y-6">
         <div className="flex items-center justify-between">
           <div><h1 className="text-3xl font-black text-neutral-900">Leads</h1><p className="text-neutral-500 font-medium">{leads.length} registros</p></div>
@@ -15296,22 +15303,24 @@ ${pedidoLinea ? `^FO260,258
         </div>
         {/* V142: el mapa de verdad (todos los restaurantes, visitados y por visitar) está en Prospección */}
         <Card className="p-6 text-center" data-rf-no>
-          <p className="text-lg font-bold text-neutral-900">🗺️ El mapa está en Prospección</p>
+          <p className="text-lg font-bold text-neutral-900">🗺️ El mapa está en Captación</p>
           <p className="text-sm text-neutral-700 mt-1 max-w-lg mx-auto">Allí salen en un mapa real los restaurantes del listado, los visitados y los que faltan, con sus visitas, la cobertura por código postal y la ruta a pie.</p>
-          <Button className="mx-auto mt-4" onClick={() => setActiveSection('prospeccion')}><MapPin size={18} /> Abrir Prospección</Button>
+          <Button className="mx-auto mt-4" onClick={() => { setProspTab('mapa'); setActiveSection('prospeccion'); }}><MapPin size={18} /> Abrir el mapa</Button>
         </Card>
       </div>
     );
 
     return (
       <div className="space-y-6">
-        <div className="flex items-center justify-between">
-          <div><h1 className="text-3xl font-black text-neutral-900">Leads</h1><p className="text-neutral-500 font-medium">{leads.length} registros · {Object.entries(LINEAS_NEGOCIO).map(([k, l]) => `${leads.filter(x => lineaDeTipo(x.tipo) === k).length} ${l.label.toLowerCase()}`).join(' · ')}</p></div>
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          {embebido
+            ? <p className="text-neutral-600 font-medium">{leads.length} leads · {Object.entries(LINEAS_NEGOCIO).map(([k, l]) => `${leads.filter(x => lineaDeTipo(x.tipo) === k).length} ${l.label.toLowerCase()}`).join(' · ')}</p>
+            : <div><h1 className="text-3xl font-black text-neutral-900">Leads</h1><p className="text-neutral-500 font-medium">{leads.length} registros · {Object.entries(LINEAS_NEGOCIO).map(([k, l]) => `${leads.filter(x => lineaDeTipo(x.tipo) === k).length} ${l.label.toLowerCase()}`).join(' · ')}</p></div>}
           <div className="flex items-center gap-3 flex-wrap justify-end">
             {renderSelectorLinea()}{/* V84 */}
-            <ViewSwitcher view={viewLeads} setView={setViewLeads} onExport={() => exportToExcel(filtered, 'leads', exportColumns)} showMap onMapToggle={() => setViewLeads('map')} />
+            <ViewSwitcher view={viewLeads === 'map' ? 'list' : viewLeads} setView={setViewLeads} onExport={() => exportToExcel(filtered, 'leads', exportColumns)} showMap={!embebido} onMapToggle={() => setViewLeads('map')} />{/* V145: en Captación el mapa es su pestaña 🗺️ */}
             <input type="file" ref={fileInputRef} className="hidden" accept=".xlsx,.xls,.csv" onChange={e => { if (e.target.files[0]) handleImportLeads(e.target.files[0]); e.target.value = ''; }} />
-            <Button variant="secondary" onClick={() => fileInputRef.current?.click()}><Upload size={18} /> Importar Excel</Button>
+            <Button variant="secondary" className={embebido ? 'hidden md:flex' : ''} onClick={() => fileInputRef.current?.click()}><Upload size={18} /> Importar Excel</Button>
             <Button onClick={() => { setEditingItem(null); setShowModal('lead'); }}><Plus size={20} /> Nuevo Lead</Button>
           </div>
         </div>
@@ -15346,6 +15355,13 @@ ${pedidoLinea ? `^FO260,258
             }
           });
           if (pendientes.length === 0) return null;
+          // V145: dentro de Captación la lista de «toca hoy» ya está en ⚡ Hoy: aquí solo un aviso que lleva allí
+          if (embebido) return (
+            <button onClick={() => setProspTab('hoy')} className="w-full flex items-center justify-between gap-3 p-3 rounded-2xl border border-red-200 bg-red-50 text-left" data-rf-no>
+              <span className="text-sm font-bold text-red-800"><Bell size={16} className="inline mr-1" />{pendientes.length} seguimiento{pendientes.length !== 1 ? 's' : ''} para hoy o atrasado{pendientes.length !== 1 ? 's' : ''}</span>
+              <span className="text-sm font-semibold text-red-700 whitespace-nowrap">Ver en ⚡ Hoy →</span>
+            </button>
+          );
           return (
             <Card className="p-4 bg-red-50 border-red-200">
               <h3 className="font-bold text-red-800 mb-2 flex items-center gap-2">
@@ -37324,8 +37340,8 @@ h1.title-en { text-align: center; font-size: 9pt; font-style: italic; color: #66
           <NavItem icon={BarChart3} label="Dashboard" section="dashboard" />
           <NavItem icon={Calendar} label="Calendario" section="calendario" badge={tareasPendientes} />
           <div className="pt-3 mt-3 border-t border-neutral-700">{sidebarOpen && <p className="text-[10px] text-neutral-500 px-4 mb-2 uppercase tracking-wider">Comercial</p>}</div>
-          <NavItem icon={Target} label="Leads" section="leads" badge={leadsNuevos} />
-          <NavItem icon={MapPin} label="Prospección" section="prospeccion" badge={prospHoyToca} />{/* V142 */}
+          {!puedeVer('prospeccion') && <NavItem icon={Target} label="Leads" section="leads" badge={leadsNuevos} />}{/* V145: los leads van dentro de Captación */}
+          <NavItem icon={MapPin} label="Captación" section="prospeccion" badge={(prospHoyToca || 0) + leadsNuevos} />{/* V142 · V145: leads + prospección */}
           <NavItem icon={Gift} label="Muestras" section="muestras" badge={muestras.filter(m => m.estado === 'pendiente').length} />
           <NavItem icon={Users} label="Clientes" section="clientes" />
           <NavItem icon={ClipboardList} label="Presupuestos" section="presupuestos" badge={presupuestos.filter(p => p.estado === 'pendiente').length} />
